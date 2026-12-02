@@ -16,6 +16,8 @@
 //      else. Those are the security assertions.
 //   3. THE HISTORY GOES ANYWAY. Archiving the parent must not quietly take the invoices, tickets,
 //      units or documents with it — those are the reason for keeping the record at all.
+import http from 'node:http';
+
 const B = process.env.BASE ?? 'http://localhost:3000';
 let cookie = '';
 async function call(p, { method = 'GET', body, raw = false } = {}) {
@@ -240,6 +242,51 @@ let cust, site;
 
   await call('/api/customers/' + ec.id, { method: 'PUT', body: { name: 'ARCHIVE-TEST EditForm ' + stamp, status: 'Active' } });
   ok(!(await call('/api/customers/' + ec.id)).json.archived_at, 'and setting it back to Active reactivates it — the two ways cannot disagree');
+}
+
+// ---- 14. an archived device is never contacted — proven, not assumed ---------------------------------------
+// A stand-in router on this machine that records every request. Each action is first run against
+// it while the device is live (the control: proof the action really reaches the hardware, so the
+// silence afterwards means something), then again once the device is archived.
+{
+  const hits = [];
+  const fake = http.createServer((req, res) => {
+    hits.push(req.method + ' ' + req.url);
+    res.setHeader('content-type', 'application/json');
+    res.end(req.method === 'GET' ? '[]' : '{}');
+  });
+  await new Promise(r => fake.listen(0, '127.0.0.1', r));
+  const addr = '127.0.0.1:' + fake.address().port;
+  const mk = (name, extra) => call('/api/devices', { body: { name: `ARCHIVE-TEST ${name} ${stamp}`, management_mode: 'platform', status: 'Deployed',
+    mgmt_address: addr, admin_username: 'admin', admin_password: 'x', serial: `ARCH-${name}-${stamp}`, ...extra } }).then(r => r.json);
+  const ros = await mk('RouterOS', { platform: 'routeros' });
+  const ow = await mk('OpenWrt', { platform: 'openwrt', mgmt_transport: 'http' });
+  const actions = [
+    [ros, 'POST', 'poll', {}], [ros, 'GET', 'dhcp-leases'], [ros, 'GET', 'wifi-clients'],
+    [ros, 'POST', 'backup', {}], [ros, 'POST', 'resources/now', {}], [ros, 'POST', 'speedtest', {}], [ros, 'POST', 'reboot', {}],
+    [ow, 'POST', 'poll', {}], [ow, 'POST', 'wifi-sessions/now', {}]
+  ];
+  const run = ([d, method, path, body]) => call(`/api/devices/${d.id}/${path}`, { method, body });
+  for (const a of actions) {
+    const before = hits.length; await run(a);
+    ok(hits.length > before, `control: ${a[1]} ${a[2]} on a live ${a[0] === ros ? 'RouterOS' : 'OpenWrt'} device reaches it`);
+  }
+  for (const d of [ros, ow]) await call('/api/devices/' + d.id, { method: 'DELETE', body: { reason: 'RMA' } });
+  hits.length = 0;
+
+  for (const a of actions) {
+    const r = await run(a);
+    ok(r.status >= 400 && /deactivated/i.test((r.json && r.json.error) || ''), `${a[1]} ${a[2]} on an archived device is refused, saying it is deactivated`);
+  }
+  // The probe knocks on fixed ports, so the stand-in cannot see it; it must still refuse.
+  const pr = await call(`/api/devices/${ros.id}/probe`, { body: {} });
+  ok(pr.status === 409 && /deactivated/i.test(pr.json.error), 'probing an archived device is refused');
+  const bl = await call('/api/blocklist/push', { body: { device_id: ros.id } });
+  ok(/deactivated/i.test(bl.t), 'a blocklist push aimed at an archived device is refused');
+  const batch = await call('/api/batch', { body: { op: 'reboot', device_ids: [ros.id, ow.id] } });
+  ok(/deactivated/i.test(batch.t), 'a batch job skips archived devices, and says why');
+  ok(hits.length === 0, `and not one request reached the archived devices${hits.length ? ' — got ' + hits.slice(0, 4).join(', ') : ''}`);
+  fake.close();
 }
 
 console.log(`RESULT: ${pass} passed, ${fail} failed`);

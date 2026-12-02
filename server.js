@@ -52,7 +52,7 @@ import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
 import nodemailer from 'nodemailer';
-import { r2, todayStr, esc2, normPhone, clientIp, contentDisposition } from './lib/core.js';
+import { r2, todayStr, esc2, normPhone, clientIp, contentDisposition, isTimeZone, setBusinessTimeZone } from './lib/core.js';
 import { normalizeDueDay, normalizeBool, normalizeMac, normalizeMoney, normalizePlan, normalizeName } from './lib/normalize.js';
 import registerBilling from './domains/billing.js';
 import registerSupport from './domains/support.js';
@@ -73,7 +73,7 @@ import registerMonitoring from './domains/monitoring.js';
 import { demoGate, registerDemo, registerShapeExport, startDemoTraffic, DEMO_INFO } from './domains/demo.js';
 import { populateDemo } from './lib/demodata.js';
 import { addressKey, unitFromAddress } from './lib/address.js';
-import { PLATFORMS, platformOf, capMap, capsFor, driverFor, guessPlatform } from './lib/drivers/index.js';
+import { PLATFORMS, platformOf, capMap, capsFor, driverFor, guessPlatform, assertContactable } from './lib/drivers/index.js';
 import { sshExec } from './lib/sshexec.js';
 import { probeDevice } from './lib/probe.js';
 
@@ -157,8 +157,7 @@ async function harvestThreats(d) {
     for (const [ip, c] of Object.entries(counts)) up.run(ip, 'failed login', c, d.name, c);
     return Object.keys(counts).length;
   }
-  const user = d.admin_username || 'admin';
-  const H = { Authorization: 'Basic ' + Buffer.from(user + ':' + d.admin_password).toString('base64'), Accept: 'application/json' };
+  const H = rosHeaders(d);
   const r = await restReq(d.mgmt_address, '/rest/log', { headers: H, timeoutMs: 7000 });
   if (r.status >= 400) return 0;
   let logs; try { logs = JSON.parse(r.body); } catch { return 0; }
@@ -184,8 +183,7 @@ async function pushBlocklistToDevice(d) {
     if (!r.ok) return { added: 0, removed: 0, total: r.total || 0, error: r.error };
     return { added: r.changed ? r.total : 0, removed: 0, total: r.total, ruleAdded: r.changed, unchanged: !!r.unchanged };
   }
-  const user = d.admin_username || 'admin';
-  const H = { Authorization: 'Basic ' + Buffer.from(user + ':' + d.admin_password).toString('base64'), Accept: 'application/json' };
+  const H = rosHeaders(d);
   const ips = activeBlockIps();
   const want = new Set(ips);
   const cur = await restReq(d.mgmt_address, '/rest/ip/firewall/address-list', { headers: H });
@@ -539,6 +537,7 @@ app.delete('/api/models/:id', requireNoc, (req, res) => {
 
 // ---- management overlay settings + provisioning (NOC/Admin) ----
 const getSetting = (k) => { const r = db.prepare('SELECT value FROM settings WHERE key=?').get(k); return r ? r.value : null; };
+setBusinessTimeZone(getSetting('time_zone'));   // what "today" means, app-wide (lib/core.js todayStr)
 const setSetting = (k, v) => db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v == null ? '' : v);
 // Send email via the configured SMTP server (no-op if not configured). Never throws to the caller.
 async function sendMail({ to, subject, text, html, replyTo, headers, attachments }) {
@@ -556,6 +555,7 @@ const mailSafe = (opts) => { sendMail(opts).catch(e => console.warn('email send 
 
 app.get('/api/settings', requireNoc, (req, res) => {
   res.json({
+    time_zone: getSetting('time_zone') || '',
     zt_network_id: getSetting('zt_network_id') || '',
     wg_endpoint: getSetting('wg_endpoint') || '',
     wg_subnet: getSetting('wg_subnet') || '',
@@ -623,6 +623,12 @@ app.get('/api/settings', requireNoc, (req, res) => {
 });
 app.put('/api/settings', requireNoc, (req, res) => {
   const b = req.body || {};
+  if (b.time_zone !== undefined) {
+    const tz = String(b.time_zone || '').trim();
+    if (tz && !isTimeZone(tz)) return res.status(400).json({ error: `"${tz}" is not a time zone this server knows — use a name like America/Phoenix` });
+    setSetting('time_zone', tz);
+    setBusinessTimeZone(tz);
+  }
   for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
   if (b.backup_enable_ssh !== undefined) setSetting('backup_enable_ssh', b.backup_enable_ssh ? '1' : '0');
   for (const k of ['invoice_terms', 'recurring_invoice_terms']) if (b[k] !== undefined) setSetting(k, String(b[k])); // multi-line, don't trim internal formatting
@@ -975,13 +981,13 @@ app.post('/api/devices/:id/poll', requireNoc, async (req, res) => {
   }
   // rosErr's wording is about the RouterOS web service, so it only applies to RouterOS. The other
   // drivers already produce their own actionable messages.
-  catch (e) { res.status(e.http === 400 ? 400 : 502).json({ error: e.http ? e.message : (platformOf(d) === 'routeros' ? rosErr(e) : e.message) }); }
+  catch (e) { res.status(e.code === 'DEACTIVATED' ? 409 : e.http === 400 ? 400 : 502).json({ error: e.http ? e.message : (platformOf(d) === 'routeros' ? rosErr(e) : e.message) }); }
 });
 // Poll every reachable platform router (refresh versions/info) — limited concurrency
 app.post('/api/devices/poll-all', requireNoc, async (req, res) => {
   // Devices explicitly marked as not managed from here are skipped rather than attempted and failed
   // — otherwise every run reports failures for hardware nobody expects it to reach.
-  const devs = db.prepare("SELECT * FROM devices WHERE management_mode='platform' AND COALESCE(platform,'routeros')<>'unknown' AND mgmt_address IS NOT NULL AND mgmt_address<>'' AND admin_password IS NOT NULL AND admin_password<>''").all();
+  const devs = db.prepare("SELECT * FROM devices WHERE archived_at IS NULL AND management_mode='platform' AND COALESCE(platform,'routeros')<>'unknown' AND mgmt_address IS NOT NULL AND mgmt_address<>'' AND admin_password IS NOT NULL AND admin_password<>''").all();
   let ok = 0, fail = 0, idx = 0;
   const worker = async () => { while (idx < devs.length) { const d = devs[idx++]; try { await pollDeviceCore(d); ok++; } catch { fail++; } } };
   await Promise.all(Array.from({ length: Math.min(5, devs.length) }, worker));
@@ -1000,6 +1006,7 @@ app.post('/api/devices/:id/probe', requireNoc, async (req, res) => {
   const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
   if (!d) return res.status(404).json({ error: 'not found' });
   if (!d.mgmt_address) return res.status(400).json({ error: 'This device has no management address to probe' });
+  try { assertContactable(d); } catch (e) { return res.status(409).json({ error: e.message }); }
 
   // Probing only ever targets an address already recorded against a device by a NOC user, never one
   // supplied in the request — otherwise this endpoint becomes a port scanner pointed at anything.
@@ -1061,10 +1068,12 @@ function probeHttp({ url, method = 'GET', headers = {}, body = null, timeoutMs =
 
 // ---- RouterOS DHCP lease management (NOC/Admin) ----
 function rosHeaders(d) {
+  assertContactable(d);           // every RouterOS login is built here, so a deactivated device never gets one
   const user = d.admin_username || 'admin';
   return { Authorization: 'Basic ' + Buffer.from(user + ':' + d.admin_password).toString('base64'), Accept: 'application/json' };
 }
 function rosErr(e) {
+  if (e.code === 'DEACTIVATED') return e.message;
   if (e.code === 'ETIMEDOUT' || e.message === 'timeout') return 'Device unreachable (timed out) — is the server on the management overlay and the IP correct?';
   if (e.code === 'ECONNREFUSED') return 'Device refused on ports 443 and 80 — enable the RouterOS web service (www or www-ssl).';
   return 'Could not reach device: ' + e.message;

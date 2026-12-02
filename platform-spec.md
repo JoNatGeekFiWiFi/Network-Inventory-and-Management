@@ -47,7 +47,11 @@ Different departments see different layouts over the **same underlying data**. N
      by password or by magic link, and the refusal reads as "invalid email or password" rather than
      announcing that the account is closed. A deactivated device is never polled, backed up or
      reconciled — the platform stops opening connections to hardware that has left the network,
-     while keeping its credentials for when it comes back out of the box.
+     while keeping its credentials for when it comes back out of the box. No action reaches it
+     either: poll, probe, reboot, backup, speed test, Wi-Fi, DHCP, batch and blocklist are all
+     refused with "deactivated", because every connection to a device passes one check. A router
+     pulled while carrying a customer's suspension rules is not contacted to remove them; they come
+     off the moment it is reactivated.
    - **The history stays with it.** Archiving a parent never cascades: invoices, tickets, signed
      documents, MDU units and files all survive, and a restored record comes back whole. Live counts
      (`site_count`, `device_count`) exclude archived children, so four closed sites and one open one
@@ -471,6 +475,10 @@ Monitoring's alert settings and health status; code is our own.)
 they are back in good standing (a payment triggers an immediate check). Only automatic suspensions
 lift themselves — a suspension a person made stays until a person lifts it.
 
+**Dates follow the business's time zone** (Settings → Billing → Business time zone, e.g.
+America/Phoenix; blank = UTC). "Today" for days late, holds, warnings and invoice dates is the date
+there, not the UTC date — which in Phoenix rolls over at 5 pm and made suspensions land early.
+
 **Overrides:** exempt (never auto-suspend, with a reason), hold (keep on until a date — the quick
 override when restoring someone who still owes), and **payment arrangements**: an extension to a
 date, or the balance split into installments (cent-exact, on a schedule). Installments are tracked
@@ -483,7 +491,21 @@ HTTP is DNATed to the server's captive port over the management overlay and masq
 router, so the server knows exactly which customer is asking and redirects to their own page
 (/suspended/<token>: balance, invoices, Pay buttons, arrangement status). Only the forward path is
 touched, so management is never cut. Routers shared with other customers (MDU units) are skipped
-and reported. Failed router changes retry hourly.
+and reported. Failed restores retry every ten minutes for the first six retries, then hourly without
+a cap. Failed suspensions retry hourly up to 72 failed attempts. Only the failed router is retried.
+The Suspensions report flags a restore after three failures and a suspension at the cap; the NOC and
+admins are notified once per threshold through their enabled bell and email channels. Archived
+devices are never contacted.
+
+**Management through the router is never cut either.** Our own equipment behind the router (access
+points, switches on their own WireGuard or ZeroTier tunnel) is matched by its inventory MAC and keeps
+all its traffic, DNS included; anything that routes is not exempted, because it would carry the
+customer's traffic under its own MAC. The WireGuard hub's public address stays reachable, so a
+WireGuard tunnel survives even with no MAC on file. Replies to staff and platform sessions through the
+router get through, without giving the customer any new way onto the management network. Equipment
+with no MAC on file, and managed routers behind this one, are named in the suspension status. An
+OpenWrt router whose management overlay sits in its LAN zone is refused rather than suspended.
+The customer's DNS keeps working (UDP and TCP, IPv4 and IPv6).
 
 **Report:** Suspensions page — suspended now (with per-router status), late, payment arrangements,
 overrides, history, and the policy settings.

@@ -18,13 +18,14 @@ import {
   toCents, fmtCents, monthlyCents, isDate, addDays, dueDates, nextOccurrence, attributeRecurring,
   EXPENSE_CATEGORIES, VENDOR_KINDS, FREQUENCIES, categoryOr, vendorKindOr, frequencyOr
 } from '../lib/expenses.js';
+import { todayStr } from '../lib/core.js';
 
 // Receipts: photos and PDFs. Deliberately narrower than general attachments — a receipt is a
 // picture of a piece of paper or a PDF bill, and nothing else needs to be accepted here.
 const RECEIPT_MIME = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/heic': '.heic', 'image/heif': '.heif', 'application/pdf': '.pdf' };
 const RECEIPT_MAX = 15 * 1024 * 1024;
 const EXPENSE_PARENTS = ['customer', 'site', 'pop'];
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayStr();             // the business's time zone (Settings)
 
 export default function registerVendors(app, ctx) {
   const { db, N, audit, requireNoc, files } = ctx;
