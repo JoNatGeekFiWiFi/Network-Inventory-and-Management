@@ -9,10 +9,12 @@
 //   sudo bash /opt/netinv/tools/device-check.sh --device 12      # one router (id or name)
 //   sudo bash /opt/netinv/tools/device-check.sh --live-suspend 12 --yes
 //
-// --live-suspend actually suspends ONE router for about 20 seconds, checks the rules are on, then
-// removes them and checks they are gone. The router's customers lose internet for those seconds.
-// Use it on a test router, or a customer who knows. Management access is never affected (the rules
-// are forward-chain only, and on OpenWrt the change rolls itself back if we lose contact).
+// --live-suspend actually suspends ONE router for about 20 seconds (--hold <seconds> to change it),
+// checks the rules are on, that the router still answers, and that our equipment behind it (access
+// points, switches on their own WireGuard/ZeroTier tunnel) still answers; then removes the rules and
+// checks they are gone. The router's customers lose internet for those seconds. Use it on a test
+// router, or a customer who knows. On OpenWrt, tunnels that were already up ride through on
+// connection tracking for a few minutes, so --hold 240 is the honest test there.
 import { DatabaseSync } from 'node:sqlite';
 import https from 'node:https';
 import http from 'node:http';
@@ -21,7 +23,7 @@ import os from 'node:os';
 import { promises as dnsp } from 'node:dns';
 import { driverFor, platformOf, capsFor } from '../lib/drivers/index.js';
 import { sshExec } from '../lib/sshexec.js';
-import { gardenHosts, captiveIpFor, findOverlayZone, openwrtOurs, enforceRouterOS, enforceOpenWrt, routerosIsSuspended, openwrtIsSuspended, TAG } from '../lib/suspendrouter.js';
+import { gardenHosts, captiveIpFor, findOverlayZone, openwrtOurs, enforceRouterOS, enforceOpenWrt, routerosIsSuspended, openwrtIsSuspended, TAG, managementExemptions, hubEndpointIps } from '../lib/suspendrouter.js';
 
 const args = process.argv.slice(2);
 const arg = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
@@ -217,10 +219,21 @@ async function liveSuspend(d) {
   const call = (m, p, b) => rest(d, p, { method: m, body: b, timeoutMs: 15000 });
   const drv = key === 'openwrt' ? await driverFor(d, { sshExec }) : null;
   const apply = async (suspend) => key === 'routeros'
-    ? enforceRouterOS(call, { suspend, captiveIp, captivePort: CAPTIVE_PORT, garden, protect: [captiveIp, d.mgmt_address] })
-    : enforceOpenWrt(drv, { suspend, mgmtAddress: d.mgmt_address, captiveIp, captivePort: CAPTIVE_PORT,
+    ? enforceRouterOS(call, { suspend, captiveIp, captivePort: CAPTIVE_PORT, garden, protect: [captiveIp, d.mgmt_address], management })
+    : enforceOpenWrt(drv, { suspend, mgmtAddress: d.mgmt_address, captiveIp, captivePort: CAPTIVE_PORT, management,
         gardenIps: suspend ? [...new Set((await Promise.all(garden.map(h => /^\d/.test(h) ? [h] : dnsp.resolve4(h).catch(() => [])))).flat())] : [] });
   const isOn = () => (key === 'routeros' ? routerosIsSuspended(call) : openwrtIsSuspended(drv));
+  // Our equipment at the same site, and whether each answers before we start.
+  const siteDevices = d.assigned_site_id ? db.prepare(`SELECT d.id, d.name, d.mac, d.status, d.archived_at, d.mgmt_address, d.mgmt_overlay, d.iface_roles_json, m.device_type
+    FROM devices d LEFT JOIN device_models m ON m.id=d.model_id WHERE d.assigned_type='site' AND d.assigned_site_id=?`).all(d.assigned_site_id) : [];
+  const management = managementExemptions({ router: d, siteDevices, endpointIps: await hubEndpointIps(setting('wg_endpoint'), (h) => dnsp.resolve4(h)),
+    settings: { wg_supernet: setting('wg_supernet'), wg_subnet: setting('wg_subnet'), mgmt_overlay_cidr: setting('mgmt_overlay_cidr') } });
+  for (const w of management.warnings) row(d.name, 'equipment behind router', 'warn', w);
+  const behind = siteDevices.filter(x => x.id !== d.id && !x.archived_at && x.status === 'Deployed' && x.mgmt_address);
+  const answers = async (x) => { for (const p of [443, 80, 22, 8291, 8080]) if (await tcpOpen(x.mgmt_address, p, 3000)) return true; return false; };
+  const before = new Map();
+  for (const x of behind) before.set(x.id, await answers(x));
+  const hold = Math.max(10, Number(arg('--hold')) || 20);
   try {
     row(d.name, 'apply suspension', 'ok', await apply(true));
     row(d.name, 'rules on router', (await isOn()) ? 'ok' : 'fail');
@@ -228,8 +241,13 @@ async function liveSuspend(d) {
     let back = false;
     try { back = key === 'routeros' ? (await rest(d, '/rest/system/resource')).status < 400 : !!(await drv.identity()); } catch {}
     row(d.name, 'management still works', back ? 'ok' : 'fail', back ? 'API still answers while suspended' : 'could not reach the API while suspended');
-    console.log('  … holding 20 s — try a phone on this router now: it should get the payment page');
-    await new Promise(r => setTimeout(r, 20000));
+    console.log(`  … holding ${hold} s — try a phone on this router now: it should get the payment page`);
+    await new Promise(r => setTimeout(r, hold * 1000));
+    for (const x of behind) {
+      if (!before.get(x.id)) { row(d.name, `${x.name} answers`, 'skip', 'did not answer before the test either'); continue; }
+      const now = await answers(x);
+      row(d.name, `${x.name} answers`, now ? 'ok' : 'fail', now ? 'still reachable over its tunnel while suspended' : 'LOST while suspended');
+    }
   } catch (e) { row(d.name, 'apply suspension', 'fail', e.message); }
   try {
     row(d.name, 'remove suspension', 'ok', await apply(false));

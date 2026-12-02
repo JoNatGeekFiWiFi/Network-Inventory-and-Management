@@ -8,7 +8,7 @@ import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { promises as dnsp } from 'node:dns';
 import { standing, decide, validateArrangement, splitInstallments, installmentProgress, isOpen, isoDay, DEFAULTS } from '../lib/suspension.js';
-import { gardenHosts, captiveIpFor, enforceRouterOS, enforceOpenWrt } from '../lib/suspendrouter.js';
+import { gardenHosts, captiveIpFor, enforceRouterOS, enforceOpenWrt, managementExemptions, hubEndpointIps } from '../lib/suspendrouter.js';
 import { driverFor, platformOf } from '../lib/drivers/index.js';
 import { sshExec } from '../lib/sshexec.js';
 
@@ -103,20 +103,28 @@ export default function registerSuspension(app, ctx) {
     return [...ips];
   }
 
-  async function routerOSFor(d, suspend) {
+  /** What suspending this router must leave alone: our equipment at its site and the management network. */
+  async function managementFor(d) {
+    const siteDevices = d.site_id ? db.prepare(`SELECT d.id, d.name, d.mac, d.status, d.archived_at, d.mgmt_address, d.mgmt_overlay, d.iface_roles_json, m.device_type
+      FROM devices d LEFT JOIN device_models m ON m.id=d.model_id WHERE d.assigned_type='site' AND d.assigned_site_id=?`).all(d.site_id) : [];
+    return managementExemptions({ router: d, siteDevices, endpointIps: await hubEndpointIps(getSetting('wg_endpoint'), (h) => dnsp.resolve4(h)),
+      settings: { wg_supernet: getSetting('wg_supernet'), wg_subnet: getSetting('wg_subnet'), mgmt_overlay_cidr: getSetting('mgmt_overlay_cidr') } });
+  }
+
+  async function routerOSFor(d, suspend, management) {
     const call = async (method, path, body) => {
       const r = await restReq(d.mgmt_address, path, { headers: rosHeaders(d), method, body, timeoutMs: 15000 });
       return { status: r.status, body: r.body };
     };
     if (!suspend) return enforceRouterOS(call, { suspend: false });
     const captiveIp = captiveTarget(d);
-    return enforceRouterOS(call, { suspend: true, captiveIp, captivePort: CAPTIVE_PORT, garden: garden(), protect: [captiveIp, d.mgmt_address] });
+    return enforceRouterOS(call, { suspend: true, captiveIp, captivePort: CAPTIVE_PORT, garden: garden(), protect: [captiveIp, d.mgmt_address], management });
   }
 
-  async function openWrtFor(d, suspend) {
+  async function openWrtFor(d, suspend, management) {
     const driver = await driverFor(d, { sshExec });
     if (!suspend) return enforceOpenWrt(driver, { suspend: false });
-    return enforceOpenWrt(driver, { suspend: true, mgmtAddress: d.mgmt_address, captiveIp: captiveTarget(d), captivePort: CAPTIVE_PORT, gardenIps: await resolveAll(garden()) });
+    return enforceOpenWrt(driver, { suspend: true, mgmtAddress: d.mgmt_address, captiveIp: captiveTarget(d), captivePort: CAPTIVE_PORT, gardenIps: await resolveAll(garden()), management });
   }
 
   async function enforceDevice(d, cid, suspend) {
@@ -125,9 +133,16 @@ export default function registerSuspension(app, ctx) {
     if (!d.mgmt_address || !d.admin_password) { recordDevice.run(d.id, cid, want, 'skipped', 'No management address or admin password'); return; }
     try {
       let detail;
-      if (d.platformKey === 'routeros') detail = await routerOSFor(d, suspend);
-      else if (d.platformKey === 'openwrt') detail = await openWrtFor(d, suspend);
+      const management = suspend ? await managementFor(d) : null;
+      if (d.platformKey === 'routeros') detail = await routerOSFor(d, suspend, management);
+      else if (d.platformKey === 'openwrt') detail = await openWrtFor(d, suspend, management);
       else { recordDevice.run(d.id, cid, want, 'skipped', `Suspension is not supported on ${d.platformKey}`); return; }
+      if (management) {
+        const n = management.equipmentMacs.length;
+        if (n) detail += ` · ${n} piece(s) of our equipment left reachable`;
+        if (management.warnings.length) detail += ' · ' + management.warnings.join(' · ');
+      }
+      detail = detail.slice(0, 400);
       recordDevice.run(d.id, cid, want, 'applied', detail);
       audit({ user: { email: 'system', role: 'system' } }, 'suspend-router', 'device#' + d.id, `${want}: ${detail}`);
     } catch (e) {

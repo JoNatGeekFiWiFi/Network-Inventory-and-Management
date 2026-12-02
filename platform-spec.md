@@ -485,6 +485,16 @@ router, so the server knows exactly which customer is asking and redirects to th
 touched, so management is never cut. Routers shared with other customers (MDU units) are skipped
 and reported. Failed router changes retry hourly.
 
+**Management through the router is never cut either.** Our own equipment behind the router (access
+points, switches on their own WireGuard or ZeroTier tunnel) is matched by its inventory MAC and keeps
+all its traffic, DNS included; anything that routes is not exempted, because it would carry the
+customer's traffic under its own MAC. The WireGuard hub's public address stays reachable, so a
+WireGuard tunnel survives even with no MAC on file. Replies to staff and platform sessions through the
+router get through, without giving the customer any new way onto the management network. Equipment
+with no MAC on file, and managed routers behind this one, are named in the suspension status. An
+OpenWrt router whose management overlay sits in its LAN zone is refused rather than suspended.
+The customer's DNS keeps working (UDP and TCP, IPv4 and IPv6).
+
 **Report:** Suspensions page — suspended now (with per-router status), late, payment arrangements,
 overrides, history, and the policy settings.
 
