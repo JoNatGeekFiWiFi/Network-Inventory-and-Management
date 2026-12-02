@@ -3133,6 +3133,8 @@ async function renderSettings() {
       <h2 style="margin-bottom:12px"><i class="ti ti-file-invoice"></i> Billing &amp; Stripe</h2>
       <div class="grid2">${field('Company name (on invoices/emails)', 'bill_company', s.bill_company, { ph: 'GeekFi WiFi' })}${field('Invoice number prefix', 'bill_prefix', s.bill_prefix, { mono: true })}</div>
       ${field('Next invoice number', 'bill_next', s.bill_next, { mono: true })}
+      ${field('Business time zone', 'time_zone', s.time_zone, { mono: true, ph: 'e.g. America/Phoenix — blank = UTC' })}
+      <div class="help">What "today" means for invoice dates and the suspension clock (days late, holds, warnings). Use your own zone, e.g. America/Phoenix.</div>
       ${field('Stripe secret key', 'stripe_secret', '', { mono: true, ph: s.has_stripe_secret ? 'unchanged' : 'sk_live_… (Stripe → Developers → API keys)' })}
       ${field('Stripe webhook signing secret', 'stripe_webhook_secret', '', { mono: true, ph: s.has_stripe_webhook_secret ? 'unchanged' : 'whsec_… (add the endpoint first, see below)' })}
       <div class="help">Invoices live in this platform; Stripe only processes card &amp; ACH payments — card data never touches this server. In Stripe → Developers → Webhooks, add endpoint <span class="mono">${esc((s.public_base_url || 'https://your-domain') + '/stripe/webhook')}</span> with events <span class="mono">checkout.session.completed</span>, <span class="mono">checkout.session.async_payment_succeeded</span>, <span class="mono">checkout.session.async_payment_failed</span>, then paste its signing secret above so online payments mark invoices paid automatically.</div>

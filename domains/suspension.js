@@ -7,10 +7,11 @@ import http from 'node:http';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { promises as dnsp } from 'node:dns';
-import { standing, decide, validateArrangement, splitInstallments, installmentProgress, isOpen, isoDay, DEFAULTS } from '../lib/suspension.js';
+import { standing, decide, validateArrangement, splitInstallments, installmentProgress, isOpen, DEFAULTS } from '../lib/suspension.js';
 import { gardenHosts, captiveIpFor, enforceRouterOS, enforceOpenWrt, managementExemptions, hubEndpointIps } from '../lib/suspendrouter.js';
 import { driverFor, platformOf } from '../lib/drivers/index.js';
 import { sshExec } from '../lib/sshexec.js';
+import { todayStr, businessTimeZone } from '../lib/core.js';
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (n) => '$' + Number(n || 0).toFixed(2);
@@ -18,7 +19,7 @@ const money = (n) => '$' + Number(n || 0).toFixed(2);
 export default function registerSuspension(app, ctx) {
   const { db, requireNoc, audit, getSetting, setSetting, restReq, rosHeaders } = ctx;
   const CAPTIVE_PORT = Number(process.env.CAPTIVE_PORT || 3080);
-  const today = () => isoDay(Date.now());
+  const today = () => todayStr();          // the business's time zone (Settings), not UTC
 
   // ---- settings ----
   function policy() {
@@ -464,7 +465,8 @@ h1{font-size:22px;margin:0 0 4px}.sub{color:#5f6b76;margin:0}.inv{display:flex;j
 
   app.get('/api/suspension/settings', requireNoc, (req, res) => {
     res.json({ auto: autoOn(), ...policy(), garden: garden(), garden_setting: getSetting('suspend_garden') || '',
-      captive_port: CAPTIVE_PORT, captive_redirect_ip: getSetting('captive_redirect_ip') || '', public_base_url: pubBase() });
+      captive_port: CAPTIVE_PORT, captive_redirect_ip: getSetting('captive_redirect_ip') || '', public_base_url: pubBase(),
+      today: today(), time_zone: businessTimeZone() });
   });
   app.put('/api/suspension/settings', requireNoc, (req, res) => {
     const b = req.body || {};

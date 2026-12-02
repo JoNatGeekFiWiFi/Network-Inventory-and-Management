@@ -475,6 +475,10 @@ Monitoring's alert settings and health status; code is our own.)
 they are back in good standing (a payment triggers an immediate check). Only automatic suspensions
 lift themselves — a suspension a person made stays until a person lifts it.
 
+**Dates follow the business's time zone** (Settings → Billing → Business time zone, e.g.
+America/Phoenix; blank = UTC). "Today" for days late, holds, warnings and invoice dates is the date
+there, not the UTC date — which in Phoenix rolls over at 5 pm and made suspensions land early.
+
 **Overrides:** exempt (never auto-suspend, with a reason), hold (keep on until a date — the quick
 override when restoring someone who still owes), and **payment arrangements**: an extension to a
 date, or the balance split into installments (cent-exact, on a schedule). Installments are tracked

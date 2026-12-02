@@ -52,7 +52,7 @@ import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
 import nodemailer from 'nodemailer';
-import { r2, todayStr, esc2, normPhone, clientIp, contentDisposition } from './lib/core.js';
+import { r2, todayStr, esc2, normPhone, clientIp, contentDisposition, isTimeZone, setBusinessTimeZone } from './lib/core.js';
 import { normalizeDueDay, normalizeBool, normalizeMac, normalizeMoney, normalizePlan, normalizeName } from './lib/normalize.js';
 import registerBilling from './domains/billing.js';
 import registerSupport from './domains/support.js';
@@ -537,6 +537,7 @@ app.delete('/api/models/:id', requireNoc, (req, res) => {
 
 // ---- management overlay settings + provisioning (NOC/Admin) ----
 const getSetting = (k) => { const r = db.prepare('SELECT value FROM settings WHERE key=?').get(k); return r ? r.value : null; };
+setBusinessTimeZone(getSetting('time_zone'));   // what "today" means, app-wide (lib/core.js todayStr)
 const setSetting = (k, v) => db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v == null ? '' : v);
 // Send email via the configured SMTP server (no-op if not configured). Never throws to the caller.
 async function sendMail({ to, subject, text, html, replyTo, headers, attachments }) {
@@ -554,6 +555,7 @@ const mailSafe = (opts) => { sendMail(opts).catch(e => console.warn('email send 
 
 app.get('/api/settings', requireNoc, (req, res) => {
   res.json({
+    time_zone: getSetting('time_zone') || '',
     zt_network_id: getSetting('zt_network_id') || '',
     wg_endpoint: getSetting('wg_endpoint') || '',
     wg_subnet: getSetting('wg_subnet') || '',
@@ -621,6 +623,12 @@ app.get('/api/settings', requireNoc, (req, res) => {
 });
 app.put('/api/settings', requireNoc, (req, res) => {
   const b = req.body || {};
+  if (b.time_zone !== undefined) {
+    const tz = String(b.time_zone || '').trim();
+    if (tz && !isTimeZone(tz)) return res.status(400).json({ error: `"${tz}" is not a time zone this server knows — use a name like America/Phoenix` });
+    setSetting('time_zone', tz);
+    setBusinessTimeZone(tz);
+  }
   for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
   if (b.backup_enable_ssh !== undefined) setSetting('backup_enable_ssh', b.backup_enable_ssh ? '1' : '0');
   for (const k of ['invoice_terms', 'recurring_invoice_terms']) if (b[k] !== undefined) setSetting(k, String(b[k])); // multi-line, don't trim internal formatting
