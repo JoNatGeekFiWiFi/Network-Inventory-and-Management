@@ -1,5 +1,6 @@
 // Suspension for nonpayment: the policy, the router rules, and the whole flow through the API.
 import { DatabaseSync } from 'node:sqlite';
+import http from 'node:http';
 import { standing, decide, splitInstallments, validateArrangement, installmentProgress, addDays } from '../lib/suspension.js';
 import {
   routerosPlan, routerosSuspend, routerosClear, routerosIsSuspended, gardenHosts, captiveIpFor,
@@ -258,6 +259,52 @@ function fakeRouter({ lan = true, v6 = true } = {}) {
   const sup = async () => { let c2 = ''; const r1 = await fetch(B + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'support@geekitek.test', password: 'support123' }) });
     c2 = r1.headers.get('set-cookie').split(';')[0]; return (await fetch(B + `/api/customers/${cust.id}/service/suspend`, { method: 'POST', headers: { cookie: c2, 'content-type': 'application/json' }, body: '{}' })).status; };
   ok(await sup() === 403, 'support staff cannot suspend customers');
+}
+
+// ---- an archived router is never contacted; its rules come off when it is reactivated ----
+if (process.env.TEST_DB_PATH) {
+  const B = process.env.BASE ?? 'http://localhost:3000';
+  let cookie = '';
+  const call = async (p, { method = 'GET', body } = {}) => {
+    const h = {}; if (body !== undefined) { h['content-type'] = 'application/json'; if (method === 'GET') method = 'POST'; }
+    if (cookie) h.cookie = cookie;
+    const r = await fetch(B + p, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined });
+    const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0];
+    const t = await r.text(); let j = null; try { j = JSON.parse(t); } catch {} return { status: r.status, json: j };
+  };
+  const hits = [];
+  const fake = http.createServer((req, res) => { hits.push(req.method + ' ' + req.url); res.setHeader('content-type', 'application/json'); res.end(req.method === 'GET' ? '[]' : '{}'); });
+  await new Promise(r => fake.listen(0, '127.0.0.1', r));
+  await call('/api/login', { body: { email: 'admin@geekitek.test', password: 'admin123' } });
+  await call('/api/suspension/settings', { method: 'PUT', body: { auto: true } });
+  const acct = (await call('/api/accounts')).json[0];
+  const cust = (await call('/api/customers', { body: { name: 'Pulled Router LLC', account_ids: [acct.id], billing_email: '' } })).json;
+  const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const inv = (await call('/api/billing/invoices', { body: { customer_id: cust.id, date: day(-60), due_date: day(-30), items: [{ description: 'Internet', quantity: 1, unit_price: 80, taxable: 0 }] } })).json;
+  await call(`/api/billing/invoices/${inv.id}/send`, { body: {} });
+  const db = new DatabaseSync(process.env.TEST_DB_PATH);
+  // This machine has no address on a management overlay, so give the payment-page redirect a fallback.
+  db.prepare("INSERT INTO settings (key, value) VALUES ('captive_redirect_ip', '127.0.0.1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  const site = Number(db.prepare("INSERT INTO sites (account_id, customer_id, name) VALUES (?,?, 'Pulled Router site')").run(acct.id, cust.id).lastInsertRowid);
+  const devId = Number(db.prepare(`INSERT INTO devices (name, status, management_mode, platform, mgmt_address, admin_password, assigned_type, assigned_site_id, iface_roles_json)
+    VALUES ('Pulled router','Deployed','platform','routeros',?,'x','site',?,'{"ether1":"WAN1"}')`).run('127.0.0.1:' + fake.address().port, site).lastInsertRowid);
+
+  const row = () => db.prepare('SELECT state, detail, attempts FROM suspension_devices WHERE device_id=?').get(devId) || {};
+  await call('/api/suspension/run', { body: {} });
+  ok((await call(`/api/customers/${cust.id}/suspension`)).json.suspended_at && hits.length > 0, 'control: suspending the customer reaches their router');
+  // That router has no LAN list, so the change fails.
+  ok(row().state === 'pending' && /LAN/.test(row().detail || '') && row().attempts >= 1, 'a router change that fails is recorded as pending, with why, to be retried');
+  // Then it is pulled from the field.
+  await call('/api/devices/' + devId, { method: 'DELETE', body: { reason: 'pulled' } });
+  hits.length = 0;
+  await call('/api/suspension/run', { body: {} });
+  ok(hits.length === 0, 'the hourly retry does not contact a router that has been archived');
+  ok(row().state === 'deactivated' && /reactivated/i.test(row().detail || ''), 'it is recorded as deactivated, not left retrying, and says what happens next');
+
+  await call(`/api/devices/${devId}/restore`, { body: {} });
+  for (let i = 0; i < 20 && !hits.length; i++) await new Promise(r => setTimeout(r, 100));
+  ok(hits.some(h => /firewall/.test(h)), 'reactivating it takes the suspension rules off straight away, so it cannot go back out still blocking');
+  db.close(); fake.close();
 }
 
 console.log(`RESULT: ${pass} passed, ${fail} failed`);

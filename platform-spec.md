@@ -47,7 +47,11 @@ Different departments see different layouts over the **same underlying data**. N
      by password or by magic link, and the refusal reads as "invalid email or password" rather than
      announcing that the account is closed. A deactivated device is never polled, backed up or
      reconciled — the platform stops opening connections to hardware that has left the network,
-     while keeping its credentials for when it comes back out of the box.
+     while keeping its credentials for when it comes back out of the box. No action reaches it
+     either: poll, probe, reboot, backup, speed test, Wi-Fi, DHCP, batch and blocklist are all
+     refused with "deactivated", because every connection to a device passes one check. A router
+     pulled while carrying a customer's suspension rules is not contacted to remove them; they come
+     off the moment it is reactivated.
    - **The history stays with it.** Archiving a parent never cascades: invoices, tickets, signed
      documents, MDU units and files all survive, and a restored record comes back whole. Live counts
      (`site_count`, `device_count`) exclude archived children, so four closed sites and one open one

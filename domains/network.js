@@ -8,7 +8,7 @@ import { writeFileSync, createReadStream, existsSync, statSync, unlinkSync, copy
 import { join, extname } from "node:path";
 import net from "node:net";
 import { r2 } from "../lib/core.js";
-import { platformOf, driverFor, can, PLATFORMS } from "../lib/drivers/index.js";
+import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
 import { sshExec } from "../lib/sshexec.js";
 
 export default function registerNetwork(app, ctx) {
@@ -37,6 +37,7 @@ export default function registerNetwork(app, ctx) {
   function dhcpDevice(req, res) {
     const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
     if (!d) { res.status(404).json({ error: 'not found' }); return null; }
+    try { assertContactable(d); } catch (e) { res.status(409).json({ error: e.message }); return null; }
     if (!d.mgmt_address) { res.status(400).json({ error: 'No management IP — assign/provision the overlay first' }); return null; }
     if (!d.admin_password) { res.status(400).json({ error: 'Add an admin password (and username) for this device first' }); return null; }
     return d;
@@ -55,8 +56,9 @@ export default function registerNetwork(app, ctx) {
    * 502 blaming the device for not being a MikroTik.
    */
   const requireCap = (capability) => (req, res, next) => {
-    const d = db.prepare('SELECT id, name, platform FROM devices WHERE id=?').get(req.params.id);
+    const d = db.prepare('SELECT id, name, platform, archived_at FROM devices WHERE id=?').get(req.params.id);
     if (!d) return res.status(404).json({ error: 'not found' });
+    try { assertContactable(d); } catch (e) { return res.status(409).json({ error: e.message }); }
     if (can(d, capability)) return next();
     const label = PLATFORMS[platformOf(d)].label;
     return res.status(400).json({
@@ -328,8 +330,11 @@ export default function registerNetwork(app, ctx) {
 
   // AN ARCHIVED DEVICE IS NEVER CONTACTED.
   //
-  // Every query in this file that reaches out to hardware — polling, backups, ZeroTier
-  // reconciliation, batch config — carries `archived_at IS NULL`. Archiving a device means it has
+  // Every job that sweeps the fleet — polling, backups, ZeroTier reconciliation, blocklist — selects
+  // with `archived_at IS NULL`. And every way of opening a connection to one device (rosHeaders,
+  // driverFor, the platform probe) calls assertContactable first, so a route or job that forgets the
+  // filter is refused rather than trusted: test/archive.mjs proves no request reaches an archived
+  // device, against a stand-in router that records every request. Archiving a device means it has
   // left the network: pulled from a site, RMA'd, sitting in a box. Continuing to open SSH sessions
   // to its old address is at best noise in the logs, and at worst a login attempt against whatever
   // now answers on that IP.
@@ -1249,6 +1254,9 @@ export default function registerNetwork(app, ctx) {
     const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
     if (!d) return res.status(404).json({ error: 'not found' });
     db.prepare('UPDATE devices SET archived_at=NULL, archived_by=NULL, archived_reason=NULL WHERE id=?').run(d.id);
+    // It may have been pulled while carrying a customer's suspension rules, which were never cleared
+    // because a deactivated device is not contacted. Clear them now, in the background.
+    if (ctx.suspension && ctx.suspension.deviceReactivated) ctx.suspension.deviceReactivated(d.id).catch(() => {});
     audit(req, 'edit', 'device#' + d.id, 'restored from archive');
     res.json({ ok: true, archived: false });
   });
