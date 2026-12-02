@@ -491,7 +491,11 @@ HTTP is DNATed to the server's captive port over the management overlay and masq
 router, so the server knows exactly which customer is asking and redirects to their own page
 (/suspended/<token>: balance, invoices, Pay buttons, arrangement status). Only the forward path is
 touched, so management is never cut. Routers shared with other customers (MDU units) are skipped
-and reported. Failed router changes retry hourly.
+and reported. Failed restores retry every ten minutes for the first six retries, then hourly without
+a cap. Failed suspensions retry hourly up to 72 failed attempts. Only the failed router is retried.
+The Suspensions report flags a restore after three failures and a suspension at the cap; the NOC and
+admins are notified once per threshold through their enabled bell and email channels. Archived
+devices are never contacted.
 
 **Management through the router is never cut either.** Our own equipment behind the router (access
 points, switches on their own WireGuard or ZeroTier tunnel) is matched by its inventory MAC and keeps

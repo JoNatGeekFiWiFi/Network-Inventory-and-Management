@@ -1,7 +1,7 @@
 // Suspension for nonpayment: the policy, the router rules, and the whole flow through the API.
 import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
-import { standing, decide, splitInstallments, validateArrangement, installmentProgress, addDays } from '../lib/suspension.js';
+import { standing, decide, splitInstallments, validateArrangement, installmentProgress, addDays, retryDue, retryAlert } from '../lib/suspension.js';
 import {
   routerosPlan, routerosSuspend, routerosClear, routerosIsSuspended, gardenHosts, captiveIpFor,
   findOverlayZone, openwrtPlan, openwrtOurs, TAG, DEFAULT_GARDEN, enforceRouterOS, enforceOpenWrt, managementExemptions, hubEndpointIps
@@ -61,6 +61,18 @@ let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(
   ok(validateArrangement({ kind: 'installments', installments: [{ due_date: '2026-10-01', amount: 10 }] }, { today: T, balance: 100 }).error, 'a plan that does not cover the balance is refused');
   ok(validateArrangement({ kind: 'extension', extend_until: '2026-09-01' }, { today: T }).error, 'an extension in the past is refused');
   ok(addDays('2026-02-27', 3) === '2026-03-02', 'date arithmetic crosses months');
+
+  // Retrying a router change that failed.
+  const NOW = Date.parse('2026-12-02T12:00:00Z');
+  const due = (want, attempts, minAgo, state = 'pending') => retryDue({ want, state, attempts, updatedAt: NOW - minAgo * 60000 }, NOW);
+  ok(!due('normal', 1, 9) && due('normal', 1, 11), 'a failed router change is tried again after 10 minutes');
+  ok(due('normal', 6, 11) && !due('normal', 7, 30) && due('normal', 7, 61), 'every 10 minutes for the first hour, then hourly');
+  ok(due('normal', 500, 61), 'lifting a suspension never gives up — a customer who has paid must not stay cut off');
+  ok(due('suspended', 71, 61) && !due('suspended', 72, 600), 'applying one stops after three days of trying');
+  ok(!due('normal', 1, 600, 'applied') && !due('normal', 1, 600, 'deactivated') && !due('normal', 1, 600, 'skipped'), 'only pending changes are retried');
+  ok(retryAlert({ want: 'normal', attempts: 3 }) === 'restore-stuck' && retryAlert({ want: 'normal', attempts: 2 }) === null && retryAlert({ want: 'normal', attempts: 4 }) === null,
+    'staff are told once, on the third failed try to lift a suspension');
+  ok(retryAlert({ want: 'suspended', attempts: 72 }) === 'suspend-gave-up' && retryAlert({ want: 'suspended', attempts: 3 }) === null, 'and once when applying one is given up');
 }
 
 // ---- RouterOS rules, against a pretend router ----
@@ -495,6 +507,72 @@ if (process.env.TEST_DB_PATH) {
   await call(`/api/devices/${devId}/restore`, { body: {} });
   for (let i = 0; i < 20 && !hits.length; i++) await new Promise(r => setTimeout(r, 100));
   ok(hits.some(h => /firewall/.test(h)), 'reactivating it takes the suspension rules off straight away, so it cannot go back out still blocking');
+  db.close(); fake.close();
+}
+
+// ---- a router that will not answer: retried on schedule, staff told, a paid customer never left blocked ----
+if (process.env.TEST_DB_PATH) {
+  const B = process.env.BASE ?? 'http://localhost:3000';
+  let cookie = '';
+  const call = async (p, { method = 'GET', body } = {}) => {
+    const h = {}; if (body !== undefined) { h['content-type'] = 'application/json'; if (method === 'GET') method = 'POST'; }
+    if (cookie) h.cookie = cookie;
+    const r = await fetch(B + p, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined });
+    const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0];
+    const t = await r.text(); let j = null; try { j = JSON.parse(t); } catch {} return { status: r.status, json: j };
+  };
+  const hits = [];
+  const fake = http.createServer((req, res) => { hits.push(req.method + ' ' + req.url); res.statusCode = 503; res.end(''); });   // up, but failing
+  await new Promise(r => fake.listen(0, '127.0.0.1', r));
+  await call('/api/login', { body: { email: 'admin@geekitek.test', password: 'admin123' } });
+  await call('/api/suspension/settings', { method: 'PUT', body: { auto: true } });
+  const acct = (await call('/api/accounts')).json[0];
+  const cust = (await call('/api/customers', { body: { name: 'Unreachable Router LLC', account_ids: [acct.id], billing_email: '' } })).json;
+  const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const inv = (await call('/api/billing/invoices', { body: { customer_id: cust.id, date: day(-60), due_date: day(-30), items: [{ description: 'Internet', quantity: 1, unit_price: 90, taxable: 0 }] } })).json;
+  await call(`/api/billing/invoices/${inv.id}/send`, { body: {} });
+  const db = new DatabaseSync(process.env.TEST_DB_PATH);
+  db.prepare("INSERT INTO settings (key, value) VALUES ('captive_redirect_ip', '127.0.0.1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  const site = Number(db.prepare("INSERT INTO sites (account_id, customer_id, name) VALUES (?,?, 'Unreachable site')").run(acct.id, cust.id).lastInsertRowid);
+  const devId = Number(db.prepare(`INSERT INTO devices (name, status, management_mode, platform, mgmt_address, admin_password, assigned_type, assigned_site_id, iface_roles_json)
+    VALUES ('Flaky router','Deployed','platform','routeros',?,'x','site',?,'{"ether1":"WAN1"}')`).run('127.0.0.1:' + fake.address().port, site).lastInsertRowid);
+  const row = () => db.prepare('SELECT want, state, attempts FROM suspension_devices WHERE device_id=?').get(devId) || {};
+  const age = (min, extra = '') => db.prepare(`UPDATE suspension_devices SET updated_at=datetime('now', ?)${extra} WHERE device_id=?`).run(`-${min} minutes`, devId);
+  const notes = async (re) => ((await call('/api/notifications')).json.items || []).filter(n => re.test(n.title) && n.title.includes('Unreachable Router LLC'));
+
+  await call('/api/suspension/run', { body: {} });
+  ok(row().want === 'suspended' && row().state === 'pending', 'the suspension could not be applied: pending');
+  await call(`/api/billing/invoices/${inv.id}/pay`, { body: { amount: 90, method: 'card' } });
+  await new Promise(r => setTimeout(r, 400));
+  ok(row().want === 'normal' && row().state === 'pending' && row().attempts === 1, 'they paid; lifting it fails too — counted from one again, because it is a different change');
+
+  await call('/api/suspension/run', { body: {} });
+  ok(row().attempts === 1, 'not retried straight away');
+  age(11); hits.length = 0;
+  await call('/api/suspension/run', { body: {} });
+  ok(hits.length > 0 && row().attempts === 2, 'ten minutes later it is tried again');
+  age(11);
+  await call('/api/suspension/run', { body: {} });
+  ok(row().attempts === 3 && (await notes(/still blocked/i)).length === 1, 'on the third failure staff are told: paid, still blocked');
+  age(11);
+  await call('/api/suspension/run', { body: {} });
+  ok(row().attempts === 4 && (await notes(/still blocked/i)).length === 1, 'told once, not every hour');
+  age(61, ', attempts=500'); hits.length = 0;
+  await call('/api/suspension/run', { body: {} });
+  ok(hits.length > 0, 'it never stops trying to lift it');
+  const rep = (await call('/api/suspension/report')).json;
+  ok((rep.stuck || []).some(s => s.customer_id === cust.id && s.kind === 'restore'), 'the Suspensions page lists them as needing attention');
+
+  // Applying a suspension that will not go on: given up after three days, staff told.
+  await call(`/api/customers/${cust.id}/service/suspend`, { body: { reason: 'abuse complaint' } });
+  ok(row().want === 'suspended' && row().attempts === 1, 'a new suspension starts its own count');
+  age(61, ', attempts=71');
+  await call('/api/suspension/run', { body: {} });
+  ok(row().attempts === 72 && (await notes(/not applied/i)).length === 1, 'after three days of failures it is given up, and staff are told');
+  age(120); hits.length = 0;
+  await call('/api/suspension/run', { body: {} });
+  ok(hits.length === 0, 'and then it stops trying');
+  ok(((await call('/api/suspension/report')).json.stuck || []).some(s => s.customer_id === cust.id && s.kind === 'suspend'), 'listed as needing attention too');
   db.close(); fake.close();
 }
 
