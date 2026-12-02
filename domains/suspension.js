@@ -83,9 +83,13 @@ export default function registerSuspension(app, ctx) {
   }
 
   // ---- router enforcement ----
-  const recordDevice = db.prepare(`INSERT INTO suspension_devices (device_id, customer_id, want, state, detail, attempts, updated_at) VALUES (?,?,?,?,?,?,datetime('now'))
+  // Five values: device, customer, want, state, detail. attempts counts failed tries: a first failure
+  // is 1, any success resets it. (It used to bind a sixth, missing value into the NOT NULL attempts
+  // column, so no router status was ever saved and nothing was ever retried.)
+  const recordDevice = db.prepare(`INSERT INTO suspension_devices (device_id, customer_id, want, state, detail, attempts, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, CASE WHEN ?4 IN ('applied', 'skipped', 'deactivated') THEN 0 ELSE 1 END, datetime('now'))
     ON CONFLICT(device_id) DO UPDATE SET customer_id=excluded.customer_id, want=excluded.want, state=excluded.state, detail=excluded.detail,
-      attempts=CASE WHEN excluded.state='applied' THEN 0 ELSE suspension_devices.attempts + 1 END, updated_at=datetime('now')`);
+      attempts=CASE WHEN excluded.state IN ('applied', 'skipped', 'deactivated') THEN 0 ELSE suspension_devices.attempts + 1 END, updated_at=datetime('now')`);
 
   function captiveTarget(d) {
     const ip = captiveIpFor(d.mgmt_address, os.networkInterfaces(), getSetting('captive_redirect_ip') || null);
@@ -129,6 +133,9 @@ export default function registerSuspension(app, ctx) {
 
   async function enforceDevice(d, cid, suspend) {
     const want = suspend ? 'suspended' : 'normal';
+    // A deactivated router is never contacted. If it still carries our rules, they come off the moment
+    // it is reactivated (deviceReactivated), before it can go back out blocking someone.
+    if (d.archived_at) { recordDevice.run(d.id, cid, want, 'deactivated', 'Deactivated, so it is not contacted. Any suspension rules on it come off when it is reactivated.'); return; }
     if (d.shared) { recordDevice.run(d.id, cid, want, 'skipped', 'Shared with other customers at this site — suspend their unit or port by hand'); return; }
     if (!d.mgmt_address || !d.admin_password) { recordDevice.run(d.id, cid, want, 'skipped', 'No management address or admin password'); return; }
     try {
@@ -156,8 +163,9 @@ export default function registerSuspension(app, ctx) {
     const suspend = !!c.suspended_at;
     const routers = routersFor(cid);
     for (const d of routers) await enforceDevice(d, cid, suspend);
-    // A router that was suspended for this customer but has since moved away gets cleared too.
-    for (const row of db.prepare("SELECT device_id FROM suspension_devices WHERE customer_id=? AND want='suspended'").all(cid)) {
+    // A router that was suspended for this customer but has since moved away gets cleared too — and so
+    // does one that was deactivated before that could happen, once it is reactivated.
+    for (const row of db.prepare("SELECT device_id FROM suspension_devices WHERE customer_id=? AND (want='suspended' OR state='deactivated')").all(cid)) {
       if (routers.some(r => r.id === row.device_id)) continue;
       const d = db.prepare('SELECT * FROM devices WHERE id=?').get(row.device_id);
       if (d) await enforceDevice({ ...d, shared: false, platformKey: platformOf(d) }, cid, false);
@@ -247,8 +255,14 @@ export default function registerSuspension(app, ctx) {
     } finally { _running = false; }
   }
 
+  /** A device came back from deactivation: bring any customer whose rules it may carry back in line. */
+  async function deviceReactivated(deviceId) {
+    const rows = db.prepare("SELECT DISTINCT customer_id FROM suspension_devices WHERE device_id=? AND customer_id IS NOT NULL AND (want='suspended' OR state IN ('deactivated', 'pending'))").all(deviceId);
+    for (const r of rows) { try { await enforceCustomer(r.customer_id); } catch (e) { console.warn('suspension after reactivation', deviceId, e.message); } }
+  }
+
   ctx.suspension = {
-    check, runAll, suspend, restore, enforceCustomer, standingFor, routersFor,
+    check, runAll, suspend, restore, enforceCustomer, standingFor, routersFor, deviceReactivated,
     onPayment: async (cid) => { if (cid) await check(cid); }
   };
   ctx.jobs.runSuspensions = runAll;
