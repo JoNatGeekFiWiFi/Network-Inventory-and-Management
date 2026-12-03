@@ -47,7 +47,7 @@ import { createSession, destroySession, userForToken, parseCookies, setSessionCo
          createApiToken, userForApiToken, listApiTokens, revokeApiToken, allApiTokens } from './auth.js';
 import { hashPassword, verifyPassword } from './hash.js';
 // deviceConfig and serverPeerStanza left with the route that used them, in domains/wireguard.js.
-import { wgKeypair, nextFreeIp, serverIp, parseCidr } from './wg.js';
+import { wgKeypair } from './wg.js';
 import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
@@ -678,42 +678,10 @@ app.post('/api/settings/mail-test', requireNoc, async (req, res) => {
     res.json({ ok: true, to });
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
-// Full hub (server) wg0.conf — includes the hub private key + all peers. Sensitive, audited.
-app.get('/api/settings/wg/hub-config', requireNoc, (req, res) => {
-  const subnet = getSetting('wg_subnet'), priv = getSetting('wg_server_priv');
-  if (!subnet || !priv) return res.status(400).json({ error: 'Set the WireGuard subnet and save first' });
-  const { mask } = parseCidr(subnet);
-  const port = (getSetting('wg_endpoint') || '').split(':')[1] || '51820';
-  const peers = db.prepare("SELECT name, wg_public_key, mgmt_address FROM devices WHERE mgmt_overlay='WireGuard' AND wg_public_key IS NOT NULL AND mgmt_address IS NOT NULL").all();
-  let cfg = `[Interface]\nAddress = ${serverIp(subnet)}/${mask}\nListenPort = ${port}\nPrivateKey = ${priv}\n`;
-  for (const p of peers) cfg += `\n# ${p.name}\n[Peer]\nPublicKey = ${p.wg_public_key}\nAllowedIPs = ${p.mgmt_address}/32\n`;
-  audit(req, 'credential_read', 'settings', 'WG hub config (' + peers.length + ' peers)');
-  res.json({ config: cfg, peers: peers.length });
-});
 app.post('/api/settings/wg/regenerate', requireNoc, (req, res) => {
   const kp = wgKeypair(); setSetting('wg_server_priv', kp.privateKey); setSetting('wg_server_pub', kp.publicKey);
   audit(req, 'edit', 'settings', 'regenerated WG server key');
   res.json({ public_key: kp.publicKey });
-});
-
-// Provision (or re-provision) a device on WireGuard: keypair + non-overlapping IP
-app.post('/api/devices/:id/wireguard', requireNoc, (req, res) => {
-  const dvc = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
-  if (!dvc) return res.status(404).json({ error: 'not found' });
-  const subnet = getSetting('wg_subnet');
-  if (!subnet) return res.status(400).json({ error: 'Set a WireGuard subnet in Settings first' });
-  let pub = dvc.wg_public_key, priv = dvc.wg_private_key;
-  if (!pub || !priv) { const kp = wgKeypair(); pub = kp.publicKey; priv = kp.privateKey; }
-  let addr = dvc.mgmt_address;
-  if (!addr || dvc.mgmt_overlay !== 'WireGuard') {
-    const taken = db.prepare("SELECT mgmt_address FROM devices WHERE mgmt_overlay='WireGuard' AND mgmt_address IS NOT NULL AND id<>?").all(req.params.id).map(r => r.mgmt_address);
-    taken.push(serverIp(subnet));
-    addr = nextFreeIp(subnet, taken);
-  }
-  if (!addr) return res.status(400).json({ error: 'No free IP in the WireGuard subnet' });
-  db.prepare('UPDATE devices SET wg_public_key=?, wg_private_key=?, mgmt_overlay=?, mgmt_address=? WHERE id=?').run(pub, priv, 'WireGuard', addr, req.params.id);
-  audit(req, 'edit', 'device#' + req.params.id, 'WireGuard provisioned ' + addr);
-  res.json({ address: addr, public_key: pub });
 });
 
 // Download a device's WireGuard config (+ the server peer stanza). Contains a private key — audited.

@@ -582,7 +582,7 @@ export default function registerImportWizard(app, ctx) {
       for (const r of recs.filter(x => x.action === 'updated')) {
         let before = null; try { before = JSON.parse(r.before_json); } catch {}
         if (!before) continue;
-        const table = { account: 'accounts', customer: 'customers', site: 'sites', unit: 'site_units', device: 'devices' }[r.entity];
+        const table = { account: 'accounts', subaccount: 'account_subaccounts', customer: 'customers', site: 'sites', unit: 'site_units', device: 'devices' }[r.entity];
         if (!table) continue;
         const cols = Object.keys(before);
         if (!cols.length) continue;
