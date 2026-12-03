@@ -355,11 +355,33 @@ One command — it backs up the database first, then pulls, installs, fixes owne
 sudo bash /opt/netinv/deploy/deploy.sh
 ```
 
-DB backups from deploys are kept in `<db dir>/deploy-backups/` (newest 14). The script reads `DB_PATH`/`PORT` from the systemd unit, so it backs up the real database wherever it lives.
+DB backups from deploys are kept in `<db dir>/deploy-backups/` (newest 3 by default; requires Python 3 with sqlite3). The script reads `DB_PATH`/`PORT` from the systemd unit, so it backs up the real database wherever it lives.
 
 ## Backups
 
-Everything lives in the single SQLite file (`DB_PATH`). To back up: `sqlite3 data.db ".backup backup.db"` (or stop the service and copy the file).
+A deploy snapshot is **database-only**. It is not disaster recovery: signed PDFs,
+certificates, uploads, router configuration backups and packages are separate files.
+Deploy refuses to prune any generation until a new SQLite snapshot passes integrity
+checking. Allow room for one extra copy; use a larger volume rather than deleting the last good copy.
+
+For a complete application-data backup, schedule downtime, stop **all writers**
+(including any other process using these paths), confirm the data volume is mounted,
+and run the following with the real service environment. Supply any nondefault
+`UPLOADS_DIR`, `BACKUPS_DIR` and `PACKAGES_DIR` explicitly; running as root does not
+inherit the service environment.
+
+```bash
+python3 deploy/backup.py offline "$DB_PATH" /mnt/secure-backup/netinv
+```
+
+Restart the writers after the command, including on failure. Keep completed recovery
+directories encrypted off-host. Back up deployment configuration, environment and
+host/overlay credentials separately. To rehearse restoration, copy a completed
+recovery directory into an empty isolated directory: point a matching app version's
+DB_PATH at its data.db and its three storage paths at the restored directories.
+Restore service-user ownership and permissions, isolate outbound integrations, and
+verify signed originals/certificates against their stored hashes before cutover.
+Never overlay an old DB or WAL on a running instance.
 
 ## Project layout
 
