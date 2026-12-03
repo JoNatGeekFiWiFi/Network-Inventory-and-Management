@@ -73,6 +73,12 @@ await login('admin@geekitek.test', 'admin123');
     const second = await call('/api/wireguard/peers', { body: { name: 'WGTEST phone', kind: 'phone' } });
     ok(second.json.address !== addr, 'a second peer gets a DIFFERENT address — the pool is shared, not per-table');
 
+    const legacyDevice = (await call('/api/devices', { body: { name: 'WGTEST device page' } })).json;
+    const legacy = await call('/api/devices/'+legacyDevice.id+'/wireguard', {body:{}});
+    ok(legacy.status===200 && ![addr,second.json.address].includes(legacy.json.address), 'device page respects staff IP reservations');
+    const exportHub = async () => (await call('/api/settings/wg/hub-config')).json.config || '';
+    const exported = await exportHub();
+    ok(exported.includes('PublicKey = '+made.json.public_key) && exported.includes('PublicKey = '+legacy.json.public_key), 'hub export includes enabled staff and router keys');
     // And a device provisioned afterwards must avoid both.
     const dev = (await call('/api/devices', { body: { name: 'WGTEST router', mgmt_overlay: 'WireGuard' } })).json;
     const prov = await call(`/api/wireguard/devices/${dev.id}/provision`, { body: {} });
@@ -135,6 +141,8 @@ await login('admin@geekitek.test', 'admin123');
     // ---- disabling is not deleting ----
     const off = await call(`/api/wireguard/peers/${id}`, { method: 'PUT', body: { enabled: false } });
     ok(off.status === 200, 'a peer can be disabled');
+    const afterDisable = await exportHub();
+    ok(!afterDisable.includes(made.json.public_key) && afterDisable.includes(second.json.public_key), 'export omits disabled peer while retaining enabled staff');
     const stillThere = (await call('/api/wireguard/peers')).json.find(p => p.id === id);
     ok(stillThere && stillThere.address === addr,
       'a DISABLED peer keeps its address — revoking access is not the same as giving the number back');

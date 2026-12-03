@@ -87,6 +87,19 @@ export default function registerWireguard(app, ctx) {
     return [...devices, ...peers].map(r => r.a);
   };
 
+  // Full hub (server) wg0.conf — includes the hub private key + all peers. Sensitive, audited.
+  app.get('/api/settings/wg/hub-config', requireNoc, (req, res) => {
+    const subnet = getSetting('wg_subnet'), priv = getSetting('wg_server_priv');
+    if (!subnet || !priv) return res.status(400).json({ error: 'Set the WireGuard subnet and save first' });
+    const { bits } = parseCidr(subnet);
+    const port = (getSetting('wg_endpoint') || '').split(':')[1] || '51820';
+    const peers = desiredPeers();
+    let cfg = `[Interface]\nAddress = ${hubAddress(subnet)}/${bits}\nListenPort = ${port}\nPrivateKey = ${priv}\n`;
+    for (const p of peers) cfg += `\n# ${p.name.replace(/[\r\n]/g, ' ')}\n[Peer]\nPublicKey = ${p.publicKey}\nAllowedIPs = ${p.allowedIps}\nPersistentKeepalive = ${p.keepalive}\n`;
+    audit(req, 'credential_read', 'settings', 'WG hub config (' + peers.length + ' peers)');
+    res.json({ config: cfg, peers: peers.length });
+  });
+
   // ---- hub status -----------------------------------------------------------------------
   //
   // Deliberately reports both what the hub HAS and what it SHOULD have. "Configured" and "actually
@@ -269,7 +282,7 @@ export default function registerWireguard(app, ctx) {
    * "provisioned" but never applied looks finished and does not work, and nobody would think to
    * press sync afterwards.
    */
-  app.post('/api/wireguard/devices/:id/provision', requireNoc, async (req, res) => {
+  app.post(['/api/wireguard/devices/:id/provision', '/api/devices/:id/wireguard'], requireNoc, async (req, res) => {
     const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
     if (!d) return res.status(404).json({ error: 'not found' });
     const subnet = getSetting('wg_subnet');
@@ -282,7 +295,9 @@ export default function registerWireguard(app, ctx) {
     // still-valid address means re-provisioning does not silently renumber a working device.
     let addr = d.mgmt_address;
     const keep = addr && d.mgmt_overlay === 'WireGuard' && contains(subnet, `${addr}/32`);
-    if (!keep) addr = nextFreeAddress(subnet, takenAddresses({ exceptDeviceId: d.id }), { reserve: [hubAddress(subnet)] });
+    const reserved = [...takenAddresses({ exceptDeviceId: d.id }), hubAddress(subnet)];
+    if (keep && reserved.includes(addr)) return res.status(409).json({ error: 'Address already reserved by another device, staff peer or hub; resolve the conflict before provisioning' });
+    if (!keep) addr = nextFreeAddress(subnet, reserved);
     if (!addr) return res.status(409).json({ error: `No free address left in ${subnet}` });
 
     db.prepare('UPDATE devices SET wg_public_key=?, wg_private_key=?, mgmt_overlay=?, mgmt_address=? WHERE id=?')
