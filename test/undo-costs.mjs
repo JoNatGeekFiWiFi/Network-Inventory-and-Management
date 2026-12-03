@@ -1,13 +1,12 @@
 // Run with node --test test/undo-costs.mjs. No production data or external services.
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import express from 'express';
 import register from '../domains/importwiz.js';
 
-test('undo restores all 43 account and 12 subaccount costs', async t => {
+{
   const db = new DatabaseSync(':memory:');
-  t.after(() => db.close());
+
   db.exec(`CREATE TABLE accounts(id INTEGER PRIMARY KEY, monthly_cost REAL);
     CREATE TABLE account_subaccounts(id INTEGER PRIMARY KEY, monthly_cost REAL);
     CREATE TABLE import_batches(id INTEGER PRIMARY KEY,status TEXT,undone_at TEXT);
@@ -23,7 +22,7 @@ test('undo restores all 43 account and 12 subaccount costs', async t => {
   const app=express();
   register(app,{db,requireNoc:(_req,_res,next)=>next(),audit:()=>{}});
   const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
-  t.after(()=>server.close());
+  try {
   const res=await fetch('http://127.0.0.1:'+server.address().port+'/api/imports/3/undo',{method:'POST'});
   assert.equal(res.status,200);
   assert.equal((await res.json()).restored,55);
@@ -31,4 +30,6 @@ test('undo restores all 43 account and 12 subaccount costs', async t => {
     assert.equal(db.prepare('SELECT count(*) n FROM '+table+' WHERE monthly_cost IS NOT NULL').get().n,1);
     assert.equal(db.prepare('SELECT monthly_cost FROM '+table+' WHERE id=1').get().monthly_cost,0);
   }
-});
+  } finally { await new Promise(resolve=>server.close(resolve)); db.close(); }
+  console.log("RESULT: 1 passed, 0 failed");
+}
