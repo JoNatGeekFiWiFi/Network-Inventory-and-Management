@@ -1481,6 +1481,11 @@ async function renderDevice(id) {
   if (d.account_number) info.push(['Account #', d.account_number]);
   if (d.owner_subaccount_name) info.push(['Sub-account', d.owner_subaccount_name + (d.owner_subaccount_account ? ' · ' + d.owner_subaccount_account : '')]);
   else if (d.owner_sub_account) info.push(['Sub-account', d.owner_sub_account]);
+  if (d.carrier_observation) {
+    const o = JSON.parse(d.carrier_observation);
+    info.push(['Polled SIM billing account', esc(o.account ? o.carrier+' · '+o.account+(o.cached ? ' (last verified '+(o.verifiedAt || 'previously')+'; Finance unavailable)' : '') : 'No verified match')],
+              ['Polled service number', esc(o.phone)], ['Polled SIM/ICCID', esc(o.iccid)]);
+  }
   if (d.cell_carrier) { info.push(['Cellular carrier', d.cell_carrier]); info.push(['Phone', d.cell_phone || '—']); info.push(['IMEI', d.cell_imei || '—']); info.push(['SIM/ICCID', d.cell_sim || '—']); }
 
   let ifaces = [];
@@ -1590,6 +1595,7 @@ async function renderDevice(id) {
       <div class="help">Ping to 8.8.8.8 from the device · sampled every minute · <a class="iplink" href="/api/devices/${d.id}/export/latency.csv?range=7d">CSV</a> · <a class="iplink" href="/api/devices/${d.id}/export/traffic.csv?range=7d">traffic CSV</a></div></div></div>
     <div id="monCards"></div>`}
 
+    ${isPriv() && d.platform==='openwrt' && d.management_mode==='platform' && !d.archived_at ? `<div class="card"><div class="hd"><h2>GPS location</h2><button class="btn sm" onclick="pollDeviceGps(${d.id},this)">Poll GPS location</button></div><div class="row muted" role="status" id="gps-fix-${d.id}">On demand · supported cellular modems only</div></div>` : ''}
     <div class="card"><div class="hd"><h2>Details</h2></div><div style="padding:0 14px 10px">${info.map(([k, v]) => `<div class="kv"><span class="small sec-muted">${esc(k)}</span><span class="mono small">${v}</span></div>`).join('')}</div></div>
 
     ${portsCard}
@@ -3903,6 +3909,14 @@ async function ztSyncDevice(id) {
 async function setIfaceRole(idx, role) {
   const name = window._devPorts[idx];
   try { await api('/devices/' + window._devId + '/iface-role', { method: 'PUT', body: JSON.stringify({ iface: name, role }) }); toast(role ? `${name} → ${role}` : `${name} role cleared`); renderDevice(window._devId); } catch (e) { toast(e.message); }
+}
+async function pollDeviceGps(id,btn) {
+  const box=document.getElementById('gps-fix-'+id);
+  btn.disabled=true; box.textContent='Reading GPS…';
+  try {
+    const g=await api('/devices/'+id+'/gps',{method:'POST'});
+    box.textContent=`${g.latitude}, ${g.longitude} · ${g.altitude} m · ${g.fix}D fix · ${g.satellites} satellites · ${g.utc}`;
+  } catch(e) { box.textContent=e.message; } finally { btn.disabled=false; }
 }
 async function pollDevice(id) {
   toast('Polling device…');

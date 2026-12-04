@@ -3,6 +3,8 @@
 // before any other module is loaded. See lib/demoguard.js.
 import { DEMO } from './lib/demoguard.js';
 import express from 'express';
+import { pollGps } from './lib/openwrt-gps.js';
+import { observedBilling } from './lib/carrier-observation.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname, sep } from 'node:path';
 import { readFileSync, writeFileSync, createReadStream, existsSync, statSync, unlinkSync, copyFileSync } from 'node:fs';
@@ -758,6 +760,20 @@ async function pollViaDriver(d, key) {
   const vals = [JSON.stringify(ifaces), wifiSummary ? JSON.stringify(wifiSummary) : null, polled];
   // Only overwrite what the device actually reported. A driver returning null for the serial must
   // not erase one a technician scanned off the label — that barcode is often the only record.
+  if ('cellular' in out) {
+    const sim = out.cellular;
+    let lines = null;
+    if (sim && !DEMO) {
+      try {
+        const data = JSON.parse(readFileSync(new URL('./private/carrier-lines.json', import.meta.url), 'utf8'));
+        if (Array.isArray(data) && data.every(l => l && typeof l.phone === 'string' && typeof l.account === 'string' && typeof l.carrier === 'string' && Array.isArray(l.sims))) lines = data;
+      } catch { /* missing or unreadable Finance projection */ }
+    }
+    const previous = JSON.parse(d.carrier_observation || 'null');
+    const observation = observedBilling(sim, lines, DEMO ? null : previous, polled);
+    sets.push('carrier_observation=?');
+    vals.push(observation ? JSON.stringify(observation) : null);
+  }
   if (firstMac) { sets.push('mac=?'); vals.push(firstMac); }
   if (out.serial) { sets.push('serial=?'); vals.push(out.serial); }
   if (out.osVersion) { sets.push('ros_version=?'); vals.push(out.osVersion); }
@@ -939,6 +955,21 @@ async function pollRouterOS(d) {
     return { count: ifaces.length, interfaces: ifaces, polled_at: polled, public_ip: publicIp, set_public: setPublic, set_mgmt: setMgmt, target, harvested, wifi: wifiSummary ? wifiSummary.radios.length : 0, ros_version: rosVer, fw_version: fwCur, fw_upgrade: fwUpg };
   }
 }
+app.post('/api/devices/:id/gps', requireNoc, async (req,res) => {
+  res.set('Cache-Control','no-store');
+  const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
+  if (!d) return res.status(404).json({error:'Device not found'});
+  if (DEMO || d.archived_at || platformOf(d)!=='openwrt' || d.management_mode!=='platform' || !d.mgmt_address || !d.admin_password)
+    return res.status(400).json({error:'GPS needs a managed OpenWrt device with SSH credentials'});
+  try {
+    const gps = await pollGps(async argv => {
+      const r = await sshExec({host:d.mgmt_address, username:d.admin_username || 'root', password:d.admin_password, argv});
+      return {ok:r.ok,data:r.stdout};
+    });
+    audit(req,'poll-gps','device#'+d.id,'On-demand GPS fix');
+    res.json(gps);
+  } catch(e) { res.status(502).json({error:e.message}); }
+});
 app.post('/api/devices/:id/poll', requireNoc, async (req, res) => {
   const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
   if (!d) return res.status(404).json({ error: 'not found' });
