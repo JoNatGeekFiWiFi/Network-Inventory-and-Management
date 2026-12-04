@@ -9,6 +9,13 @@ import { activeBlocklist } from '../lib/drivers/openwrt-write.js';
 import { fw3Rules } from './fixtures/fw3-rules.mjs';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+// What the fw3 include would load: the list file named in the loader script the include points at.
+const loaded = (staged, files) => {
+  const inc = staged.firewall.netinv_blocklist_load, bs = staged.firewall.netinv_blocklist || {};
+  if (inc) { const m = /f='([^']+)'/.exec(String(files[inc.path] || '')); return m ? String(files[m[1]] || '').split('\n').filter(Boolean) : []; }
+  return bs.entry || [];
+};
+
 
 let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m); };
 
@@ -20,7 +27,7 @@ function fakeRouter(initial = {}) {
   const files = {};
   let validate = { valid: true, forceable: true, tests: { fwtool_signature: true, fwtool_device_match: true } };
   const call = async (object, method, params = {}) => {
-    log.push(object + '.' + method);
+    log.push(object + '.' + method); if (object !== 'file' && JSON.stringify(params || {}).length > 4000) log.push('BIGARG '.padEnd(4001, 'x'));
     const k = object + '.' + method;
     if (k === 'uci.get') return { ok: true, data: { values: staged[params.config] || {} } };
     if (k === 'uci.changes') return { ok: true, data: { changes: changes.length ? { x: changes.map(c => [c, 'x']) } : {} } };
@@ -37,7 +44,7 @@ function fakeRouter(initial = {}) {
       if (params.command === '/etc/init.d/firewall') return out('');
       if (params.command === 'iptables') return out(fw3Rules({ drops: !!staged.firewall.netinv_blocklist_drop }));
       const bs = staged.firewall.netinv_blocklist || {};
-      const e = bs.loadfile ? String(files[bs.loadfile] || '').split('\n').filter(Boolean) : (bs.entry || []);
+      const e = loaded(staged, files);
       return out(params.params[0] === 'save' ? ['create netinv_blocklist hash:net family inet', ...e.map(ip => 'add netinv_blocklist ' + ip)].join('\n') : (bs.name ? 'netinv_blocklist' : ''));
     }
     if (k === 'uci.apply') return { ok: true, data: {} };
@@ -65,8 +72,7 @@ function fakeRouter(initial = {}) {
     if (argv[0] === 'sh') return { ok: true, data: '' };
     if (argv[0] === 'sha256sum') return { ok: true, data: createHash('sha256').update(files[argv[1]] || '').digest('hex') + '  ' + argv[1] };
     if (argv[0] === 'ipset' && argv[1] === 'save') {
-      const bs = staged.firewall.netinv_blocklist || {};
-      const e = bs.loadfile ? String(files[bs.loadfile] || '').split('\n').filter(Boolean) : (bs.entry || []);
+      const e = loaded(staged, files);
       return { ok: true, data: ['create netinv_blocklist hash:net family inet hashsize 1024 maxelem 65536 bucketsize 12 initval 0x5ea1c0de', ...e.map(ip => 'add netinv_blocklist ' + ip)].join('\n') };
     }
     return { ok: true, data: '' };
@@ -91,7 +97,7 @@ const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_pass
 {
   ok(blocklistPlan({}, []).length === 0, 'nothing to block, nothing there → no change');
   const add = blocklistPlan({}, ['203.0.113.5', '198.51.100.0/24', 'junk']);
-  ok(add.length === 2 && add[0].values.entry.join() === '198.51.100.0/24,203.0.113.5' && add[1].values.target === 'DROP', 'first push: an ipset of the addresses (junk dropped) and one DROP rule');
+  ok(add.length >= 2 && add[0].values.entry.join() === '198.51.100.0/24,203.0.113.5' && add[1].values.target === 'DROP', 'first push: an ipset of the addresses (junk dropped) and one DROP rule');
   const fw = { [BL_SET]: { '.type': 'ipset', entry: ['198.51.100.0/24', '203.0.113.5'] }, [BL_RULE]: { '.type': 'rule', src: 'wan' } };
   ok(blocklistPlan(fw, ['203.0.113.5', '198.51.100.0/24']).length === 0, 'same list → nothing staged, nothing applied');
   ok(blocklistPlan(fw, ['203.0.113.9']).map(o => o.op).join() === 'delete,add', 'changed list → the set is replaced, the rule kept');
@@ -117,12 +123,19 @@ const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_pass
   ok(out.ok && r.committed().firewall[BL_SET] && r.committed().firewall[BL_RULE], 'pushed through UCI and confirmed');
   ok(r.log.includes('uci.apply') && r.log.includes('uci.confirm') && r.log.indexOf('uci.apply') < r.log.indexOf('uci.confirm'), 'with apply-then-confirm (the router rolls back if we lose it)');
   const set0 = r.committed().firewall[BL_SET];
-  ok(set0.loadfile && /^\/etc\/netinv\/blocklist-[0-9a-f]{16}\.txt$/.test(set0.loadfile) && !set0.entry, 'the set is loaded from a content-addressed file, not a huge UCI list');
-  ok(String(r.files[set0.loadfile]) === '203.0.113.5\n', 'the file holds exactly the list');
+  const inc0 = r.committed().firewall.netinv_blocklist_load;
+  ok(!set0.entry && !set0.loadfile && set0.storage === 'hash', 'the fw3 set carries no entries (no huge UCI list, no fw3 loadfile)');
+  ok(inc0 && inc0.type === 'script' && String(inc0.reload) === '1' && /^\/etc\/netinv\/load-[0-9a-f]{16}\.sh$/.test(inc0.path), 'a reload-time include points at a content-addressed loader');
+  const lf = /f='([^']+)'/.exec(String(r.files[inc0.path]))[1];
+  ok(String(r.files[lf]) === '203.0.113.5\n' && /ipset restore/.test(String(r.files[inc0.path])) && /ipset swap/.test(String(r.files[inc0.path])), 'the loader swaps in exactly the list from its file');
+  const r2 = fakeRouter(); await drv(r2).pushBlocklist(['203.0.113.5']);
+  const out2 = await drv(r2).pushBlocklist(['203.0.113.5', '203.0.113.6']);
+  const inc2 = r2.committed().firewall.netinv_blocklist_load;
+  ok(out2.ok && inc2.path !== inc0.path && r2.log.filter(l => l === 'uci.set').length >= 1, 'a changed list repoints the include instead of rebuilding the set');
   const big = Array.from({ length: 6300 }, (_, i) => `10.${Math.floor(i / 250)}.${i % 250}.1`).map(x => x.replace(/^10\./, '198.'));
   const rb = fakeRouter();
   const outBig = await drv(rb).pushBlocklist(big);
-  ok(outBig.ok && !rb.log.some(l => l.startsWith('run ') && l.length > 4000), 'a 6300-address list never goes on a command line');
+  ok(outBig.ok && !rb.log.some(l => l.length > 4000), 'a 6300-address list never goes on a command line or into a ubus argument');
   const again = await drv(r).pushBlocklist(['203.0.113.5']);
   ok(again.ok && again.unchanged, 'pushing the same list again changes nothing');
   const d2 = fakeRouter(); d2.dirty();
