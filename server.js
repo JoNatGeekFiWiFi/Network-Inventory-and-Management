@@ -4,7 +4,7 @@
 import { DEMO } from './lib/demoguard.js';
 import express from 'express';
 import { pollGps } from './lib/openwrt-gps.js';
-import { matchLine } from './lib/carrier-observation.js';
+import { observedBilling } from './lib/carrier-observation.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname, sep } from 'node:path';
 import { readFileSync, writeFileSync, createReadStream, existsSync, statSync, unlinkSync, copyFileSync } from 'node:fs';
@@ -762,12 +762,17 @@ async function pollViaDriver(d, key) {
   // not erase one a technician scanned off the label — that barcode is often the only record.
   if ('cellular' in out) {
     const sim = out.cellular;
-    let line = null;
+    let lines = null;
     if (sim && !DEMO) {
-      try { line = matchLine(sim, JSON.parse(readFileSync(new URL('./private/carrier-lines.json', import.meta.url), 'utf8'))); } catch {}
+      try {
+        const data = JSON.parse(readFileSync(new URL('./private/carrier-lines.json', import.meta.url), 'utf8'));
+        if (Array.isArray(data) && data.every(l => l && typeof l.phone === 'string' && typeof l.account === 'string' && typeof l.carrier === 'string' && Array.isArray(l.sims))) lines = data;
+      } catch { /* missing or unreadable Finance projection */ }
     }
+    const previous = JSON.parse(d.carrier_observation || 'null');
+    const observation = observedBilling(sim, lines, DEMO ? null : previous, polled);
     sets.push('carrier_observation=?');
-    vals.push(sim ? JSON.stringify({...sim, account:line?.account || null, carrier:line?.carrier || null, seen:polled}) : null);
+    vals.push(observation ? JSON.stringify(observation) : null);
   }
   if (firstMac) { sets.push('mac=?'); vals.push(firstMac); }
   if (out.serial) { sets.push('serial=?'); vals.push(out.serial); }

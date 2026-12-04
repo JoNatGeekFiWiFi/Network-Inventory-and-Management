@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import { observedBilling } from '../lib/carrier-observation.js';
+const sim = {iccid:'1234567890123456789',phone:'+12025550123'};
+const other = '2234567890123456789';
+const line = {carrier:'Test',account:'A',phone:'2025550123',sims:[sim.iccid]};
+const poll = (s,l,p) => observedBilling(s,l,p,'later');
+const verified = observedBilling(sim,[line],null,'original');
+assert.equal(verified.account,'A');
+const cached = poll(sim,null,verified);
+assert.deepEqual([cached.account,cached.cached,cached.verifiedAt],['A',true,'original']);
+assert.equal(poll(sim,null,cached).verifiedAt,'original');
+assert.equal(poll({...sim,iccid:other},null,cached).account,null);
+assert.equal(poll({...sim,phone:'2025550124'},null,cached).account,null);
+assert.equal(poll(sim,[{...line,sims:[other]}],cached).account,null);
+assert.equal(poll(sim,[line,{...line,phone:'2025550124'}],cached).account,null);
+assert.equal(poll(sim,[],cached).account,null);
+console.log('RESULT: 8 passed, 0 failed');

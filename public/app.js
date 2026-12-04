@@ -1483,7 +1483,7 @@ async function renderDevice(id) {
   else if (d.owner_sub_account) info.push(['Sub-account', d.owner_sub_account]);
   if (d.carrier_observation) {
     const o = JSON.parse(d.carrier_observation);
-    info.push(['Polled SIM billing account', esc(o.account ? o.carrier+' · '+o.account : 'No verified match')],
+    info.push(['Polled SIM billing account', esc(o.account ? o.carrier+' · '+o.account+(o.cached ? ' (last verified '+(o.verifiedAt || 'previously')+'; Finance unavailable)' : '') : 'No verified match')],
               ['Polled service number', esc(o.phone)], ['Polled SIM/ICCID', esc(o.iccid)]);
   }
   if (d.cell_carrier) { info.push(['Cellular carrier', d.cell_carrier]); info.push(['Phone', d.cell_phone || '—']); info.push(['IMEI', d.cell_imei || '—']); info.push(['SIM/ICCID', d.cell_sim || '—']); }
