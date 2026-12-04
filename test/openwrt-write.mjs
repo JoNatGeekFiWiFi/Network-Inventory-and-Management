@@ -37,6 +37,7 @@ function fakeRouter(initial = {}) {
     if (k === 'system.reboot') return { ok: false, unreachable: true, error: 'connection closed' };
     if (k === 'system.validate_firmware_image') return { ok: true, data: validate };
     if (k === 'rpc-sys.upgrade_start') return { ok: true, data: {} };
+    if (k === 'service.list' && !params.verbose) return { ok: true, data: { firewall: {} } };
     if (k === 'service.list') return { ok: true, data: { firewall: { triggers: [['config.change', ['if', ['eq', 'package', 'firewall'], ['run_script', '/etc/init.d/firewall', 'reload']], 1000]] } } };
     if (k === 'network.get_proto_handlers') return { ok: true, data: { static: {}, dhcp: {}, wireguard: {} } };
     return { ok: false, error: 'no such method ' + k };

@@ -12,6 +12,7 @@ for (const failure of ['none','changes','add','confirm','missing','shadowed','me
     if(obj==='session'){ logins++; return response({result:[0,{ubus_rpc_session:sid}]}); }
     assert.equal(token,sid); calls.push(method);
     if(method===failure) return response({error:{code:-32002}});
+    if(obj==='service'&&!p.verbose) return response({result:[0,{firewall:{}}]});
     if(obj==='service') return response({result:[0,failure==='notrigger'?{firewall:{triggers:[]}}:
       {firewall:{triggers:[['config.change',['if',['eq','package','firewall'],['run_script','/etc/init.d/firewall','reload']],1000]]}}]});
     if(obj==='file'){
