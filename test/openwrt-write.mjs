@@ -42,7 +42,7 @@ function fakeRouter(initial = {}) {
     if (argv[0] === 'opkg') return argv[1] === 'install' && argv[2] === 'nonexistent-pkg' ? { ok: false, error: 'Unknown package' } : { ok: true, data: 'Installing ' + (argv[2] || '') };
     return { ok: true, data: '' };
   };
-  return { transport: { kind: 'test', call, run }, committed: () => committed, log, files, setValidate: (v) => { validate = v; }, dirty: () => { changes.push('someone else'); } };
+  return { transport: { kind: 'test', call, run, async openWriteSession() { return { ok: true, transport: { call } }; } }, committed: () => committed, log, files, setValidate: (v) => { validate = v; }, dirty: () => { changes.push('someone else'); } };
 }
 const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_password: 'x', ...dev }, { transport: r.transport });
 
