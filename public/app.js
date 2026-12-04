@@ -1595,7 +1595,7 @@ async function renderDevice(id) {
       <div class="help">Ping to 8.8.8.8 from the device · sampled every minute · <a class="iplink" href="/api/devices/${d.id}/export/latency.csv?range=7d">CSV</a> · <a class="iplink" href="/api/devices/${d.id}/export/traffic.csv?range=7d">traffic CSV</a></div></div></div>
     <div id="monCards"></div>`}
 
-    ${isPriv() && d.platform==='openwrt' && d.management_mode==='platform' && !d.archived_at ? `<div class="card"><div class="hd"><h2>GPS location</h2><button class="btn sm" onclick="pollDeviceGps(${d.id},this)">Poll GPS location</button></div><div class="row muted" role="status" id="gps-fix-${d.id}">On demand · supported cellular modems only</div></div>` : ''}
+    ${isPriv() && d.platform==='openwrt' && d.management_mode==='platform' && !d.archived_at ? `<div class="card"><div class="hd"><h2>GPS location</h2><button class="btn sm" onclick="pollDeviceGps(${d.id},this)">Poll GPS location</button></div><div class="row muted" role="status" id="gps-fix-${d.id}">Not polled yet · manual check only</div></div>` : ''}
     <div class="card"><div class="hd"><h2>Details</h2></div><div style="padding:0 14px 10px">${info.map(([k, v]) => `<div class="kv"><span class="small sec-muted">${esc(k)}</span><span class="mono small">${v}</span></div>`).join('')}</div></div>
 
     ${portsCard}
@@ -3915,8 +3915,11 @@ async function pollDeviceGps(id,btn) {
   btn.disabled=true; box.textContent='Reading GPS…';
   try {
     const g=await api('/devices/'+id+'/gps',{method:'POST'});
-    box.textContent=`${g.latitude}, ${g.longitude} · ${g.altitude} m · ${g.fix}D fix · ${g.satellites} satellites · ${g.utc}`;
-  } catch(e) { box.textContent=e.message; } finally { btn.disabled=false; }
+    const age=Math.floor((Date.now()-Date.parse(g.utc))/1000);
+    const timing=!Number.isFinite(age) || age<0 ? 'fix age unknown (check clocks)' :
+      age<60 ? age+' s old at poll' : age<3600 ? Math.floor(age/60)+' min old at poll' : Math.floor(age/3600)+' h old at poll';
+    box.textContent=`Poll succeeded · ${timing} · ${g.latitude}, ${g.longitude} · ${g.altitude} m · ${g.fix}D fix · ${g.satellites} satellites · ${g.utc}`;
+  } catch(e) { box.textContent='Poll failed · no current location. '+e.message; } finally { btn.disabled=false; }
 }
 async function pollDevice(id) {
   toast('Polling device…');
