@@ -6,7 +6,7 @@ import { createDriver, parseWirelessStatus } from '../lib/drivers/openwrt.js';
 import { blocklistPlan, dhcpPlan, annotateLeases, wireguardPlan, firewallRuleFromBatch, PROTECTED_PACKAGES, BL_SET, BL_RULE } from '../lib/drivers/openwrt-write.js';
 import { capsFor } from '../lib/drivers/index.js';
 import { activeBlocklist } from '../lib/drivers/openwrt-write.js';
-import { fw3Rules } from './fw3-rules.mjs';
+import { fw3Rules } from './fixtures/fw3-rules.mjs';
 import { readFileSync } from 'node:fs';
 
 let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m); };

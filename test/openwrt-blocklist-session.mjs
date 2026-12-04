@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {createDriver} from '../lib/drivers/openwrt.js';
 import {BLOCKLIST_VERIFY} from '../lib/drivers/openwrt-write.js';
-import {fw3Rules} from './fw3-rules.mjs';
+import {fw3Rules} from './fixtures/fw3-rules.mjs';
 BLOCKLIST_VERIFY.windowMs=300; BLOCKLIST_VERIFY.stepMs=50; BLOCKLIST_VERIFY.reloadAfterMs=100;
+let passed=0;
 for (const failure of ['none','changes','add','confirm','missing','shadowed','membership','unreadable','unchanged','notrigger','nosetmatch','late','needsreload']) {
   const calls=[]; let logins=0; let lateReads=0; let reloads=0;
   const sid='1'.repeat(32);
@@ -45,5 +46,6 @@ for (const failure of ['none','changes','add','confirm','missing','shadowed','me
   if(['missing','shadowed','membership','unreadable','unchanged'].includes(failure)){
     assert.equal(result.stage,'verify'); assert(!calls.includes('confirm')); assert.equal(calls.includes('apply'), failure!=='unchanged');
   }
-  console.log('PASS pinned session:',failure);
+  console.log('PASS pinned session:',failure); passed++;
 }
+console.log(`RESULT: ${passed} passed, 0 failed`);
