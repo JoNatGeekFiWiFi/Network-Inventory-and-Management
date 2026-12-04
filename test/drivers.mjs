@@ -499,7 +499,7 @@ let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(
     const { driver } = scenario({ confirmFails: true });
     const r = await driver.setWifi({ section: 'wifi2g', ssid: 'X' });
     ok(r.ok === false && r.stage === 'confirm', 'a failed confirm is reported rather than assumed harmless');
-    ok(/revert/.test(r.error), 'and the person is told the change will not stick');
+    ok(/outcome unknown/.test(r.error) && r.rolledBack === 'unknown', 'and the person is told the outcome is unknown, not that it reverted');
   }
 
   {
