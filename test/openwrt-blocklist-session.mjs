@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import {createDriver} from '../lib/drivers/openwrt.js';
 import {BLOCKLIST_VERIFY} from '../lib/drivers/openwrt-write.js';
 import {fw3Rules} from './fw3-rules.mjs';
-BLOCKLIST_VERIFY.windowMs=300; BLOCKLIST_VERIFY.stepMs=50;
-for (const failure of ['none','changes','add','confirm','missing','shadowed','membership','unreadable','unchanged','notrigger','nosetmatch','late']) {
-  const calls=[]; let logins=0; let lateReads=0;
+BLOCKLIST_VERIFY.windowMs=300; BLOCKLIST_VERIFY.stepMs=50; BLOCKLIST_VERIFY.reloadAfterMs=100;
+for (const failure of ['none','changes','add','confirm','missing','shadowed','membership','unreadable','unchanged','notrigger','nosetmatch','late','needsreload']) {
+  const calls=[]; let logins=0; let lateReads=0; let reloads=0;
   const sid='1'.repeat(32);
   const fetchImpl=async (_,opts)=>{
     const [token,obj,method,p]=JSON.parse(opts.body).params;
@@ -18,6 +18,8 @@ for (const failure of ['none','changes','add','confirm','missing','shadowed','me
     if(obj==='file'){
       if(p.command==='iptables'&&p.params[0]==='-m') return response({result:[0,{code:failure==='nosetmatch'?2:0,stdout:''}]});
       if(p.command==='ipset'&&p.params[0]==='list') return response({result:[0,{code:0,stdout:''}]});
+      if(p.command==='/etc/init.d/firewall'){ reloads++; return response({result:[0,{code:0,stdout:''}]}); }
+      if(failure==='needsreload'&&p.command==='iptables'&&!reloads) return response({result:[0,{code:0,stdout:fw3Rules({drops:false})}]});
       if(failure==='unreadable') return response({result:[6]});
       if(failure==='late'&&p.command==='iptables'&&++lateReads<3) return response({result:[0,{code:0,stdout:'-P INPUT ACCEPT'}]});
       const rules=[fw3Rules({drops:!['missing','unchanged'].includes(failure),shadow:failure==='shadowed'?'-A INPUT -j ACCEPT':null})];
@@ -30,9 +32,12 @@ for (const failure of ['none','changes','add','confirm','missing','shadowed','me
   };
   const d=createDriver({mgmt_address:'router.test',mgmt_transport:'http'},{fetchImpl});
   const result=await d.pushBlocklist(['192.0.2.9']);
-  assert.equal(logins,1); assert.equal(result.ok,['none','late'].includes(failure), failure+': '+JSON.stringify(result));
+  assert.equal(logins,1); assert.equal(result.ok,['none','late','needsreload'].includes(failure), failure+': '+JSON.stringify(result));
   if(failure==='none') assert.deepEqual(calls.slice(-4),['apply','exec','exec','confirm']);
   if(failure==='late') assert.equal(lateReads,3);
+  if(failure==='needsreload') assert.equal(reloads,1,'exactly one firewall reload retry');
+  if(['none','late'].includes(failure)) assert.equal(reloads,0,'no extra reload when the rule loads on its own');
+  if(failure==='missing') assert.equal(reloads,1,'one retry, then refuse');
   if(['notrigger','nosetmatch'].includes(failure)){ assert.equal(result.stage,'preflight'); assert(!calls.includes('add')&&!calls.includes('apply')); }
   if(failure==='changes') assert.deepEqual(calls.filter(c=>c!=='list'&&c!=='exec'),['get','changes']);
   if(failure==='add') assert.deepEqual(calls.filter(c=>c!=='list'&&c!=='exec'),['get','changes','add','revert']);
