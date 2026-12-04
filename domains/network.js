@@ -2,6 +2,7 @@
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
 import { contentDisposition } from '../lib/core.js';
+import { blocklistWorker } from "../lib/blocklist-worker.js";
 import express from "express";
 import { randomUUID, randomBytes } from "node:crypto";
 import { writeFileSync, createReadStream, existsSync, statSync, unlinkSync, copyFileSync } from "node:fs";
@@ -1428,7 +1429,7 @@ export default function registerNetwork(app, ctx) {
    * one failing every minute, and neither could anyone reading it.
    */
   const _sampleStatus = new Map();
-  let _sampling = false, _tickN = 0, _lastPushedSig = null;
+  let _sampling = false, _tickN = 0;
   const blocklistSig = () => activeBlockIps().join(',');
   async function sampleTick() {
     if (_sampling) return; _sampling = true; _tickN++;
@@ -1462,16 +1463,6 @@ export default function registerNetwork(app, ctx) {
       if (ctx.monitoring && _tickN % 60 === 30) { try { await ctx.monitoring.hourly(); } catch (e) { console.warn('monitoring hourly:', e.message); } }
       // Tell people about anything that changed this pass — one digest each, not one per device.
       if (ctx.health) { try { await ctx.health.flush(); } catch (e) { console.warn('alert notify:', e.message); } }
-      // auto-push the blocklist when it changed (or every 10 min to repair drift)
-      if (process.env.AUTO_PUSH !== 'off') {
-        const sig = blocklistSig();
-        if (sig && (sig !== _lastPushedSig || _tickN % 10 === 0)) {
-          // Only to devices that can actually take it. Pushing an address-list to a box with no
-          // address-lists is a guaranteed failure on a timer.
-          for (const d of devs.filter(x => can(x, 'blocklistPush'))) { try { await pushBlocklistToDevice(d); } catch {} }
-          _lastPushedSig = sig;
-        }
-      }
       const cutoff = new Date(Date.now() - 5184000 * 1000).toISOString();
       db.prepare('DELETE FROM iface_traffic WHERE ts<?').run(cutoff);
       db.prepare('DELETE FROM dev_latency WHERE ts<?').run(cutoff);
@@ -1515,6 +1506,15 @@ export default function registerNetwork(app, ctx) {
         }
       }
     } finally { _sampling = false; }
+  }
+  // Independent of the fleet sampler. Never send stale queued credentials to a retired device.
+  if (process.env.AUTO_PUSH !== 'off' && process.env.SAMPLER !== 'off' && process.env.DEMO_MODE !== '1') {
+    const where = "archived_at IS NULL AND management_mode='platform' AND platform IN ('routeros','openwrt') AND COALESCE(mgmt_address,'')<>'' AND COALESCE(admin_password,'')<>''";
+    const ids=db.prepare('SELECT id FROM devices WHERE '+where+' ORDER BY id');
+    const one=db.prepare('SELECT * FROM devices WHERE id=? AND '+where);
+    const tick=blocklistWorker({eligible:()=>ids.all().map(r=>r.id),lookup:id=>one.get(id),
+      sync:d=>pushBlocklistToDevice(d,{limit:50}),warn:id=>console.warn('Blocklist sync failed for device #'+id+'; will retry')});
+    setInterval(()=>tick().catch(()=>console.warn('Blocklist worker failed')),15000);
   }
   // Never in the demo: it has no real routers, and domains/demo.js simulates the samples instead.
   if (process.env.SAMPLER !== 'off' && process.env.DEMO_MODE !== '1') {

@@ -177,7 +177,7 @@ async function harvestThreats(d) {
   return Object.keys(counts).length;
 }
 // Push the active blocklist to one device: reconcile its netinv-blocklist address-list + ensure an input drop rule.
-async function pushBlocklistToDevice(d) {
+async function pushBlocklistToDevice(d, {limit=Infinity}={}) {
   // OpenWrt: an ipset and one drop rule, staged in UCI and applied with rollback.
   if (platformOf(d) === 'openwrt') {
     const driver = await driverFor(d, { sshExec });
@@ -189,22 +189,24 @@ async function pushBlocklistToDevice(d) {
   const ips = activeBlockIps();
   const want = new Set(ips);
   const cur = await restReq(d.mgmt_address, '/rest/ip/firewall/address-list', { headers: H });
-  let all = []; if (cur.status < 400) { try { const a = JSON.parse(cur.body); if (Array.isArray(a)) all = a; } catch {} }
+  if(cur.status>=400) throw Error("Cannot read router address list");
+  const all=JSON.parse(cur.body); if(!Array.isArray(all)) throw Error("Invalid router address list");
   const existing = all.filter(e => e.list === 'netinv-blocklist'); // only touch our list
   const have = new Set(existing.map(e => e.address));
-  let added = 0, removed = 0, lastErr = null;
+  let added = 0, removed = 0, attempts = 0, pending = false, lastErr = null;
   // RouterOS REST: add = PUT (POST is for command endpoints only)
   for (const ip of ips) if (!have.has(ip)) {
+    if (attempts++ >= limit) { pending = true; break; }
     const ar = await restReq(d.mgmt_address, '/rest/ip/firewall/address-list', { headers: H, method: 'PUT', body: { list: 'netinv-blocklist', address: ip } });
     if (ar.status < 400) added++; else lastErr = ar.status + ': ' + (ar.body || '').slice(0, 120);
   }
-  for (const e of existing) if (!want.has(e.address)) { await restReq(d.mgmt_address, '/rest/ip/firewall/address-list/' + encodeURIComponent(e['.id']), { headers: H, method: 'DELETE' }); removed++; }
+  for (const e of existing) if (!want.has(e.address)) { if (attempts++ >= limit) { pending=true; break; } const del=await restReq(d.mgmt_address, '/rest/ip/firewall/address-list/' + encodeURIComponent(e['.id']), { headers: H, method: 'DELETE' }); if(del.status<400) removed++; else lastErr="Address removal failed"; }
   // ensure an input drop rule referencing the list
   let ruleAdded = false;
   const fr = await restReq(d.mgmt_address, '/rest/ip/firewall/filter', { headers: H });
-  let hasRule = false; if (fr.status < 400) { try { const rules = JSON.parse(fr.body); if (Array.isArray(rules)) hasRule = rules.some(x => x['src-address-list'] === 'netinv-blocklist' && x.action === 'drop'); } catch {} }
+  let hasRule = false; if (fr.status < 400) { try { const rules = JSON.parse(fr.body); if (Array.isArray(rules)) hasRule = rules.some(x => x['src-address-list'] === 'netinv-blocklist' && x.action === 'drop' && x.chain === 'input' && x.disabled !== 'true' && x.disabled !== true); } catch {} }
   if (!hasRule) { const rr = await restReq(d.mgmt_address, '/rest/ip/firewall/filter', { headers: H, method: 'PUT', body: { chain: 'input', 'src-address-list': 'netinv-blocklist', action: 'drop', comment: 'netinv auto-block' } }); if (rr.status < 400) ruleAdded = true; else lastErr = lastErr || (rr.status + ': ' + (rr.body || '').slice(0, 120)); }
-  return { added, removed, total: ips.length, ruleAdded, error: lastErr || undefined };
+  return { added, removed, pending, total: ips.length, ruleAdded, error: lastErr || undefined };
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
