@@ -5,6 +5,8 @@
 import { createDriver, parseWirelessStatus } from '../lib/drivers/openwrt.js';
 import { blocklistPlan, dhcpPlan, annotateLeases, wireguardPlan, firewallRuleFromBatch, PROTECTED_PACKAGES, BL_SET, BL_RULE } from '../lib/drivers/openwrt-write.js';
 import { capsFor } from '../lib/drivers/index.js';
+import { activeBlocklist } from '../lib/drivers/openwrt-write.js';
+import { fw3Rules } from './fixtures/fw3-rules.mjs';
 import { readFileSync } from 'node:fs';
 
 let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m); };
@@ -24,13 +26,19 @@ function fakeRouter(initial = {}) {
     if (k === 'uci.add') { staged[params.config][params.name] = { '.type': params.type, ...params.values }; changes.push('add ' + params.name); return { ok: true, data: {} }; }
     if (k === 'uci.set') { Object.assign(staged[params.config][params.section], params.values); changes.push('set ' + params.section); return { ok: true, data: {} }; }
     if (k === 'uci.delete') { delete staged[params.config][params.section]; changes.push('del ' + params.section); return { ok: true, data: {} }; }
+    if (k === 'uci.order') { const v = staged[params.config]; params.sections.forEach((n, i) => { if (v[n]) v[n]['.index'] = i; }); changes.push('order'); return { ok: true, data: {} }; }
     if (k === 'uci.revert') { staged = JSON.parse(JSON.stringify(committed)); changes = []; return { ok: true, data: {} }; }
+    if (k === 'file.exec') return { ok: true, data: { code: 0, stdout: params.command === 'iptables'
+      ? fw3Rules()
+      : 'create netinv_blocklist hash:net family inet\nadd netinv_blocklist 203.0.113.5' } };
     if (k === 'uci.apply') return { ok: true, data: {} };
     if (k === 'uci.confirm') { Object.assign(committed, JSON.parse(JSON.stringify(staged))); changes = []; return { ok: true, data: {} }; }
     if (k === 'system.board') return { ok: true, data: { model: 'Test', release: { version: '23.05.3', distribution: 'OpenWrt' } } };
     if (k === 'system.reboot') return { ok: false, unreachable: true, error: 'connection closed' };
     if (k === 'system.validate_firmware_image') return { ok: true, data: validate };
     if (k === 'rpc-sys.upgrade_start') return { ok: true, data: {} };
+    if (k === 'service.list' && !params.verbose) return { ok: true, data: { firewall: {} } };
+    if (k === 'service.list') return { ok: true, data: { firewall: { triggers: [['config.change', ['if', ['eq', 'package', 'firewall'], ['run_script', '/etc/init.d/firewall', 'reload']], 1000]] } } };
     if (k === 'network.get_proto_handlers') return { ok: true, data: { static: {}, dhcp: {}, wireguard: {} } };
     return { ok: false, error: 'no such method ' + k };
   };
@@ -40,9 +48,17 @@ function fakeRouter(initial = {}) {
     if (argv[0] === 'wc') return { ok: true, data: `${(files[argv[2]] || []).length} ${argv[2]}` };
     if (argv[0] === 'rm') { delete files[argv[2]]; return { ok: true, data: '' }; }
     if (argv[0] === 'opkg') return argv[1] === 'install' && argv[2] === 'nonexistent-pkg' ? { ok: false, error: 'Unknown package' } : { ok: true, data: 'Installing ' + (argv[2] || '') };
+    if (argv[0] === 'iptables' && argv[1] === '-S') {
+      const on = staged.firewall.netinv_blocklist_drop;
+      return { ok: true, data: fw3Rules({ drops: !!on }) };
+    }
+    if (argv[0] === 'ipset' && argv[1] === 'save') {
+      const e = (staged.firewall.netinv_blocklist || {}).entry || [];
+      return { ok: true, data: ['create netinv_blocklist hash:net family inet hashsize 1024 maxelem 65536 bucketsize 12 initval 0x5ea1c0de', ...e.map(ip => 'add netinv_blocklist ' + ip)].join('\n') };
+    }
     return { ok: true, data: '' };
   };
-  return { transport: { kind: 'test', call, run }, committed: () => committed, log, files, setValidate: (v) => { validate = v; }, dirty: () => { changes.push('someone else'); } };
+  return { transport: { kind: 'test', call, run, async openWriteSession() { return { ok: true, transport: { call } }; } }, committed: () => committed, log, files, setValidate: (v) => { validate = v; }, dirty: () => { changes.push('someone else'); } };
 }
 const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_password: 'x', ...dev }, { transport: r.transport });
 
@@ -63,11 +79,26 @@ const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_pass
   ok(blocklistPlan({}, []).length === 0, 'nothing to block, nothing there → no change');
   const add = blocklistPlan({}, ['203.0.113.5', '198.51.100.0/24', 'junk']);
   ok(add.length === 2 && add[0].values.entry.join() === '198.51.100.0/24,203.0.113.5' && add[1].values.target === 'DROP', 'first push: an ipset of the addresses (junk dropped) and one DROP rule');
-  const fw = { [BL_SET]: { '.type': 'ipset', entry: ['198.51.100.0/24', '203.0.113.5'] }, [BL_RULE]: { '.type': 'rule' } };
+  const fw = { [BL_SET]: { '.type': 'ipset', entry: ['198.51.100.0/24', '203.0.113.5'] }, [BL_RULE]: { '.type': 'rule', src: 'wan' } };
   ok(blocklistPlan(fw, ['203.0.113.5', '198.51.100.0/24']).length === 0, 'same list → nothing staged, nothing applied');
   ok(blocklistPlan(fw, ['203.0.113.9']).map(o => o.op).join() === 'delete,add', 'changed list → the set is replaced, the rule kept');
   ok(blocklistPlan(fw, []).every(o => o.op === 'delete') && blocklistPlan(fw, []).length === 2, 'emptied list → both removed');
 
+  ok(add[1].values.src === 'wan', 'the drop is a WAN-zone rule (lands in zone_wan_input, not appended to INPUT)');
+  const withAllow = { cfg01: { '.type': 'defaults', '.index': 0 }, cfg02: { '.type': 'zone', '.index': 1 }, cfg03: { '.type': 'rule', name: 'Allow-SSH', '.index': 2 } };
+  const ord = blocklistPlan(withAllow, ['203.0.113.5']).find(o => o.op === 'order');
+  ok(ord && ord.sections.join() === 'cfg01,cfg02,netinv_blocklist_drop,cfg03', 'new drop is ordered ahead of the existing Allow-* rules');
+  const oldRule = { ...withAllow, [BL_SET]: { '.type': 'ipset', entry: ['203.0.113.5'], '.index': 3 }, [BL_RULE]: { '.type': 'rule', src: '*', '.index': 4 } };
+  const mig = blocklistPlan(oldRule, ['203.0.113.5']);
+  ok(mig.some(o => o.op === 'set' && o.values.src === 'wan') && mig.some(o => o.op === 'order'), 'an old src=* rule is moved to the WAN zone and to the front');
+  const set1 = 'create netinv_blocklist hash:net family inet hashsize 1024\nadd netinv_blocklist 192.0.2.217';
+  ok(activeBlocklist(fw3Rules(), set1, ['192.0.2.217']), 'Spark-shaped layout with WAN-zone drops first is accepted');
+  ok(!activeBlocklist(fw3Rules({ drops: false }), set1, ['192.0.2.217']), 'set populated but no drop → refused');
+  ok(!activeBlocklist(fw3Rules({ extraWan: ['-A zone_wan_input -p tcp -m tcp --dport 22 -j ACCEPT'] }), set1, ['192.0.2.217']), 'a WAN Allow ahead of the drops → refused');
+  ok(!activeBlocklist(fw3Rules({ shadow: '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' }), set1, ['192.0.2.217']), 'an unbound INPUT accept ahead of WAN dispatch → refused');
+  ok(!activeBlocklist(fw3Rules({ shadow: '-A INPUT -i eth0 -j ACCEPT' }), set1, ['192.0.2.217']), 'an accept on a WAN device ahead of dispatch → refused');
+  ok(!activeBlocklist(fw3Rules().replace('-N input_wan_rule', '-N input_wan_rule\n-A input_wan_rule -j ACCEPT'), set1, ['192.0.2.217']), 'a non-empty custom WAN chain → refused');
+  ok(!activeBlocklist(fw3Rules(), set1, ['192.0.2.218']), 'wrong set membership → refused');
   const r = fakeRouter();
   const out = await drv(r).pushBlocklist(['203.0.113.5']);
   ok(out.ok && r.committed().firewall[BL_SET] && r.committed().firewall[BL_RULE], 'pushed through UCI and confirmed');
