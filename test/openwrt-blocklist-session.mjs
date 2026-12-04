@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createDriver} from '../lib/drivers/openwrt.js';
-import {BLOCKLIST_VERIFY} from '../lib/drivers/openwrt-write.js';
+import {BLOCKLIST_VERIFY,blocklistFile} from '../lib/drivers/openwrt-write.js';
 import {fw3Rules} from './fixtures/fw3-rules.mjs';
 BLOCKLIST_VERIFY.windowMs=300; BLOCKLIST_VERIFY.stepMs=50; BLOCKLIST_VERIFY.reloadAfterMs=100;
 let passed=0;
@@ -31,7 +31,7 @@ for (const failure of ['none','changes','add','confirm','missing','shadowed','me
       return response({result:[0,{code:0, stdout:p.command==='iptables'?rules.join('\n'):
         'create netinv_blocklist hash:net family inet\nadd netinv_blocklist '+(failure==='membership'?'192.0.2.8':'192.0.2.9')}]});
     }
-    if(method==='get' && failure==='unchanged') return response({result:[0,{values:{netinv_blocklist:{entry:['192.0.2.9']},netinv_blocklist_drop:{src:'wan'}}}]});
+    if(method==='get' && failure==='unchanged') return response({result:[0,{values:{netinv_blocklist:{loadfile:blocklistFile(['192.0.2.9'])},netinv_blocklist_drop:{src:'wan'}}}]});
     if(method==='apply') assert.equal(p.rollback,true);
     return response({result:[0,method==='changes'?{changes:{}}:method==='get'?{values:{}}:{}]});
   };
