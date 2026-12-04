@@ -1513,7 +1513,7 @@ export default function registerNetwork(app, ctx) {
     const ids=db.prepare('SELECT id FROM devices WHERE '+where+' ORDER BY id');
     const one=db.prepare('SELECT * FROM devices WHERE id=? AND '+where);
     const tick=blocklistWorker({eligible:()=>ids.all().map(r=>r.id),lookup:id=>one.get(id),
-      sync:d=>pushBlocklistToDevice(d,{limit:50}),warn:id=>console.warn('Blocklist sync failed for device #'+id+'; will retry')});
+      sync:d=>pushBlocklistToDevice(d,{limit:1024}),warn:id=>console.warn('Blocklist sync failed for device #'+id+'; will retry')});
     setInterval(()=>tick().catch(()=>console.warn('Blocklist worker failed')),15000);
   }
   // Never in the demo: it has no real routers, and domains/demo.js simulates the samples instead.

@@ -1,6 +1,7 @@
 // Network Inventory & Management Platform — API + static server (testing build)
 // FIRST import, on purpose: with DEMO_MODE=1 it closes every outbound connection except loopback
 // before any other module is loaded. See lib/demoguard.js.
+import { reconcileRouterOSBlocklist } from './lib/routeros-blocklist.js';
 import { DEMO } from './lib/demoguard.js';
 import express from 'express';
 import { pollGps } from './lib/openwrt-gps.js';
@@ -186,27 +187,8 @@ async function pushBlocklistToDevice(d, {limit=Infinity}={}) {
     return { added: r.changed ? r.total : 0, removed: 0, total: r.total, ruleAdded: r.changed, unchanged: !!r.unchanged };
   }
   const H = rosHeaders(d);
-  const ips = activeBlockIps();
-  const want = new Set(ips);
-  const cur = await restReq(d.mgmt_address, '/rest/ip/firewall/address-list', { headers: H });
-  if(cur.status>=400) throw Error("Cannot read router address list");
-  const all=JSON.parse(cur.body); if(!Array.isArray(all)) throw Error("Invalid router address list");
-  const existing = all.filter(e => e.list === 'netinv-blocklist'); // only touch our list
-  const have = new Set(existing.map(e => e.address));
-  let added = 0, removed = 0, attempts = 0, pending = false, lastErr = null;
-  // RouterOS REST: add = PUT (POST is for command endpoints only)
-  for (const ip of ips) if (!have.has(ip)) {
-    if (attempts++ >= limit) { pending = true; break; }
-    const ar = await restReq(d.mgmt_address, '/rest/ip/firewall/address-list', { headers: H, method: 'PUT', body: { list: 'netinv-blocklist', address: ip } });
-    if (ar.status < 400) added++; else lastErr = ar.status + ': ' + (ar.body || '').slice(0, 120);
-  }
-  for (const e of existing) if (!want.has(e.address)) { if (attempts++ >= limit) { pending=true; break; } const del=await restReq(d.mgmt_address, '/rest/ip/firewall/address-list/' + encodeURIComponent(e['.id']), { headers: H, method: 'DELETE' }); if(del.status<400) removed++; else lastErr="Address removal failed"; }
-  // ensure an input drop rule referencing the list
-  let ruleAdded = false;
-  const fr = await restReq(d.mgmt_address, '/rest/ip/firewall/filter', { headers: H });
-  let hasRule = false; if (fr.status < 400) { try { const rules = JSON.parse(fr.body); if (Array.isArray(rules)) hasRule = rules.some(x => x['src-address-list'] === 'netinv-blocklist' && x.action === 'drop' && x.chain === 'input' && x.disabled !== 'true' && x.disabled !== true); } catch {} }
-  if (!hasRule) { const rr = await restReq(d.mgmt_address, '/rest/ip/firewall/filter', { headers: H, method: 'PUT', body: { chain: 'input', 'src-address-list': 'netinv-blocklist', action: 'drop', comment: 'netinv auto-block' } }); if (rr.status < 400) ruleAdded = true; else lastErr = lastErr || (rr.status + ': ' + (rr.body || '').slice(0, 120)); }
-  return { added, removed, pending, total: ips.length, ruleAdded, error: lastErr || undefined };
+  const api = (path, method = 'GET', body) => restReq(d.mgmt_address, path, { headers: H, method, ...(body !== undefined ? { body } : {}) });
+  return reconcileRouterOSBlocklist(api, activeBlockIps(), { limit });
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
