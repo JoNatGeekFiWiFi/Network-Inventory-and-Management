@@ -25,6 +25,9 @@ function fakeRouter(initial = {}) {
     if (k === 'uci.set') { Object.assign(staged[params.config][params.section], params.values); changes.push('set ' + params.section); return { ok: true, data: {} }; }
     if (k === 'uci.delete') { delete staged[params.config][params.section]; changes.push('del ' + params.section); return { ok: true, data: {} }; }
     if (k === 'uci.revert') { staged = JSON.parse(JSON.stringify(committed)); changes = []; return { ok: true, data: {} }; }
+    if (k === 'file.exec') return { ok: true, data: { code: 0, stdout: params.command === 'iptables'
+      ? '-P INPUT DROP\n' + ['tcp','udp'].map(p => '-A INPUT -p '+p+' -m set --match-set netinv_blocklist src -j DROP').join('\n')
+      : 'create netinv_blocklist hash:net family inet\nadd netinv_blocklist 203.0.113.5' } };
     if (k === 'uci.apply') return { ok: true, data: {} };
     if (k === 'uci.confirm') { Object.assign(committed, JSON.parse(JSON.stringify(staged))); changes = []; return { ok: true, data: {} }; }
     if (k === 'system.board') return { ok: true, data: { model: 'Test', release: { version: '23.05.3', distribution: 'OpenWrt' } } };
