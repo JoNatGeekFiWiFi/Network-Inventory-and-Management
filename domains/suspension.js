@@ -7,10 +7,11 @@ import http from 'node:http';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { promises as dnsp } from 'node:dns';
-import { standing, decide, validateArrangement, splitInstallments, installmentProgress, isOpen, isoDay, DEFAULTS } from '../lib/suspension.js';
-import { gardenHosts, captiveIpFor, enforceRouterOS, enforceOpenWrt } from '../lib/suspendrouter.js';
+import { standing, decide, validateArrangement, splitInstallments, installmentProgress, isOpen, retryDue, retryAlert, DEFAULTS } from '../lib/suspension.js';
+import { gardenHosts, captiveIpFor, enforceRouterOS, enforceOpenWrt, managementExemptions, hubEndpointIps } from '../lib/suspendrouter.js';
 import { driverFor, platformOf } from '../lib/drivers/index.js';
 import { sshExec } from '../lib/sshexec.js';
+import { todayStr, businessTimeZone } from '../lib/core.js';
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (n) => '$' + Number(n || 0).toFixed(2);
@@ -18,7 +19,7 @@ const money = (n) => '$' + Number(n || 0).toFixed(2);
 export default function registerSuspension(app, ctx) {
   const { db, requireNoc, audit, getSetting, setSetting, restReq, rosHeaders } = ctx;
   const CAPTIVE_PORT = Number(process.env.CAPTIVE_PORT || 3080);
-  const today = () => isoDay(Date.now());
+  const today = () => todayStr();          // the business's time zone (Settings), not UTC
 
   // ---- settings ----
   function policy() {
@@ -83,9 +84,32 @@ export default function registerSuspension(app, ctx) {
   }
 
   // ---- router enforcement ----
-  const recordDevice = db.prepare(`INSERT INTO suspension_devices (device_id, customer_id, want, state, detail, attempts, updated_at) VALUES (?,?,?,?,?,?,datetime('now'))
+  // Five values: device, customer, want, state, detail. attempts counts failed tries: a first failure
+  // is 1, any success resets it. (It used to bind a sixth, missing value into the NOT NULL attempts
+  // column, so no router status was ever saved and nothing was ever retried.)
+  const recordDevice = db.prepare(`INSERT INTO suspension_devices (device_id, customer_id, want, state, detail, attempts, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, CASE WHEN ?4 IN ('applied', 'skipped', 'deactivated') THEN 0 ELSE 1 END, datetime('now'))
     ON CONFLICT(device_id) DO UPDATE SET customer_id=excluded.customer_id, want=excluded.want, state=excluded.state, detail=excluded.detail,
-      attempts=CASE WHEN excluded.state='applied' THEN 0 ELSE suspension_devices.attempts + 1 END, updated_at=datetime('now')`);
+      attempts=CASE WHEN excluded.state IN ('applied', 'skipped', 'deactivated') THEN 0
+        WHEN excluded.want != suspension_devices.want OR excluded.customer_id != suspension_devices.customer_id THEN 1
+        ELSE suspension_devices.attempts + 1 END, updated_at=datetime('now')`);
+
+  async function alertStaff(d, cid, kind, detail) {
+    const c = db.prepare('SELECT name FROM customers WHERE id=?').get(cid);
+    const title = (c?.name || 'Customer') + (kind === 'restore-stuck' ? ': service restoration failed; possibly still blocked on ' : ': suspension not applied on ') + d.name;
+    const staff = db.prepare(`SELECT u.id,u.email,p.web,p.email AS mail FROM users u LEFT JOIN notify_prefs p ON p.user_id=u.id
+      WHERE u.active=1 AND u.role IN ('admin','noc')`).all();
+    for (const u of staff) {
+      if (u.web !== 0) db.prepare("INSERT INTO notifications (user_id,level,title,body,href) VALUES (?,'problem',?,?,?)")
+        .run(u.id, title, detail, '#/customer/' + cid);
+      if (u.mail !== 0 && u.email) {
+        try { const result = await (ctx.sendMailBest || ctx.sendMail)({ to: u.email, subject: '[NOC] ' + title, text: title + '\n' + detail, purpose: 'other' });
+          if (result?.ok === false) console.warn('Suspension alert email:', result.error);
+        }
+        catch (e) { console.warn('Suspension alert email:', e.message); }
+      }
+    }
+  }
 
   function captiveTarget(d) {
     const ip = captiveIpFor(d.mgmt_address, os.networkInterfaces(), getSetting('captive_redirect_ip') || null);
@@ -103,35 +127,69 @@ export default function registerSuspension(app, ctx) {
     return [...ips];
   }
 
-  async function routerOSFor(d, suspend) {
+  /** What suspending this router must leave alone: our equipment at its site and the management network. */
+  async function managementFor(d) {
+    const siteDevices = d.site_id ? db.prepare(`SELECT d.id, d.name, d.mac, d.status, d.archived_at, d.mgmt_address, d.mgmt_overlay, d.iface_roles_json, m.device_type
+      FROM devices d LEFT JOIN device_models m ON m.id=d.model_id WHERE d.assigned_type='site' AND d.assigned_site_id=?`).all(d.site_id) : [];
+    return managementExemptions({ router: d, siteDevices, endpointIps: await hubEndpointIps(getSetting('wg_endpoint'), (h) => dnsp.resolve4(h)),
+      settings: { wg_supernet: getSetting('wg_supernet'), wg_subnet: getSetting('wg_subnet'), mgmt_overlay_cidr: getSetting('mgmt_overlay_cidr') } });
+  }
+
+  async function routerOSFor(d, suspend, management) {
     const call = async (method, path, body) => {
       const r = await restReq(d.mgmt_address, path, { headers: rosHeaders(d), method, body, timeoutMs: 15000 });
       return { status: r.status, body: r.body };
     };
     if (!suspend) return enforceRouterOS(call, { suspend: false });
     const captiveIp = captiveTarget(d);
-    return enforceRouterOS(call, { suspend: true, captiveIp, captivePort: CAPTIVE_PORT, garden: garden(), protect: [captiveIp, d.mgmt_address] });
+    return enforceRouterOS(call, { suspend: true, captiveIp, captivePort: CAPTIVE_PORT, garden: garden(), protect: [captiveIp, d.mgmt_address], management });
   }
 
-  async function openWrtFor(d, suspend) {
+  async function openWrtFor(d, suspend, management) {
     const driver = await driverFor(d, { sshExec });
     if (!suspend) return enforceOpenWrt(driver, { suspend: false });
-    return enforceOpenWrt(driver, { suspend: true, mgmtAddress: d.mgmt_address, captiveIp: captiveTarget(d), captivePort: CAPTIVE_PORT, gardenIps: await resolveAll(garden()) });
+    return enforceOpenWrt(driver, { suspend: true, mgmtAddress: d.mgmt_address, captiveIp: captiveTarget(d), captivePort: CAPTIVE_PORT, gardenIps: await resolveAll(garden()), management });
   }
 
-  async function enforceDevice(d, cid, suspend) {
+  // A payment may arrive while a retry is talking to the same router. Finish the older
+  // operation first, so it cannot overwrite the newer result or re-block the customer.
+  const deviceQueue = new Map();
+  function enforceDevice(d, cid, suspend) {
+    const previous = deviceQueue.get(d.id) || Promise.resolve();
+    const next = previous.catch(() => {}).then(() => {
+      const current = db.prepare('SELECT archived_at FROM devices WHERE id=?').get(d.id);
+      if (current) return applyDevice({ ...d, archived_at: current.archived_at }, cid, suspend);
+    }).finally(() => { if (deviceQueue.get(d.id) === next) deviceQueue.delete(d.id); });
+    deviceQueue.set(d.id, next);
+    return next;
+  }
+
+  async function applyDevice(d, cid, suspend) {
     const want = suspend ? 'suspended' : 'normal';
+    // A deactivated router is never contacted. If it still carries our rules, they come off the moment
+    // it is reactivated (deviceReactivated), before it can go back out blocking someone.
+    if (d.archived_at) { recordDevice.run(d.id, cid, want, 'deactivated', 'Deactivated, so it is not contacted. Any suspension rules on it come off when it is reactivated.'); return; }
     if (d.shared) { recordDevice.run(d.id, cid, want, 'skipped', 'Shared with other customers at this site — suspend their unit or port by hand'); return; }
     if (!d.mgmt_address || !d.admin_password) { recordDevice.run(d.id, cid, want, 'skipped', 'No management address or admin password'); return; }
     try {
       let detail;
-      if (d.platformKey === 'routeros') detail = await routerOSFor(d, suspend);
-      else if (d.platformKey === 'openwrt') detail = await openWrtFor(d, suspend);
+      const management = suspend ? await managementFor(d) : null;
+      if (d.platformKey === 'routeros') detail = await routerOSFor(d, suspend, management);
+      else if (d.platformKey === 'openwrt') detail = await openWrtFor(d, suspend, management);
       else { recordDevice.run(d.id, cid, want, 'skipped', `Suspension is not supported on ${d.platformKey}`); return; }
+      if (management) {
+        const n = management.equipmentMacs.length;
+        if (n) detail += ` · ${n} piece(s) of our equipment left reachable`;
+        if (management.warnings.length) detail += ' · ' + management.warnings.join(' · ');
+      }
+      detail = detail.slice(0, 400);
       recordDevice.run(d.id, cid, want, 'applied', detail);
       audit({ user: { email: 'system', role: 'system' } }, 'suspend-router', 'device#' + d.id, `${want}: ${detail}`);
     } catch (e) {
-      recordDevice.run(d.id, cid, want, 'pending', String(e.message || e).slice(0, 400));
+      const detail = String(e.message || e).slice(0, 400);
+      recordDevice.run(d.id, cid, want, 'pending', detail);
+      const kind = retryAlert(db.prepare('SELECT want, attempts FROM suspension_devices WHERE device_id=?').get(d.id));
+      if (kind) await alertStaff(d, cid, kind, detail);
     }
   }
 
@@ -141,8 +199,9 @@ export default function registerSuspension(app, ctx) {
     const suspend = !!c.suspended_at;
     const routers = routersFor(cid);
     for (const d of routers) await enforceDevice(d, cid, suspend);
-    // A router that was suspended for this customer but has since moved away gets cleared too.
-    for (const row of db.prepare("SELECT device_id FROM suspension_devices WHERE customer_id=? AND want='suspended'").all(cid)) {
+    // A router that was suspended for this customer but has since moved away gets cleared too — and so
+    // does one that was deactivated before that could happen, once it is reactivated.
+    for (const row of db.prepare("SELECT device_id FROM suspension_devices WHERE customer_id=? AND (want='suspended' OR state='deactivated')").all(cid)) {
       if (routers.some(r => r.id === row.device_id)) continue;
       const d = db.prepare('SELECT * FROM devices WHERE id=?').get(row.device_id);
       if (d) await enforceDevice({ ...d, shared: false, platformKey: platformOf(d) }, cid, false);
@@ -227,19 +286,50 @@ export default function registerSuspension(app, ctx) {
       const ids = db.prepare(`SELECT DISTINCT c.id FROM customers c WHERE c.archived_at IS NULL AND (c.suspended_at IS NOT NULL OR EXISTS
         (SELECT 1 FROM bill_invoices i WHERE i.customer_id=c.id AND i.status IN ('sent','partial') AND i.balance>0))`).all().map(r => r.id);
       for (const id of ids) { try { await check(id); } catch (e) { console.warn('suspension check', id, e.message); } }
-      const retry = db.prepare("SELECT DISTINCT customer_id FROM suspension_devices WHERE state='pending' AND attempts < 72").all();
-      for (const r of retry) { try { await enforceCustomer(r.customer_id); } catch {} }
+      await retryPending();
     } finally { _running = false; }
   }
 
+  let retrying = false;
+  async function retryPending() {
+    if (retrying) return;
+    retrying = true;
+    try {
+      // Archival is a local state change, not a network retry; record it even during backoff.
+      db.prepare(`UPDATE suspension_devices SET state='deactivated', attempts=0, updated_at=datetime('now'),
+        detail='Deactivated, so it is not contacted. Any suspension rules on it come off when it is reactivated.'
+        WHERE state='pending' AND device_id IN (SELECT id FROM devices WHERE archived_at IS NOT NULL)`).run();
+      const pending = db.prepare("SELECT device_id FROM suspension_devices WHERE state='pending' AND (want='normal' OR attempts<72)").all();
+      for (const { device_id } of pending) {
+        try {
+          const row = db.prepare("SELECT *, unixepoch(updated_at)*1000 AS updatedAt FROM suspension_devices WHERE device_id=?").get(device_id);
+          if (!row || !retryDue(row)) continue;
+          const cid = row.customer_id;
+          const customer = db.prepare('SELECT suspended_at FROM customers WHERE id=? AND archived_at IS NULL').get(cid);
+          if (!customer) continue;
+          const current = routersFor(cid).find(d => d.id === device_id);
+          const d = current || db.prepare('SELECT * FROM devices WHERE id=?').get(device_id);
+          if (d) await enforceDevice({ ...d, platformKey: platformOf(d) }, cid, !!(current && customer.suspended_at));
+        } catch (e) { console.warn('suspension retry', device_id, e.message); }
+      }
+    } finally { retrying = false; }
+  }
+
+  /** A device came back from deactivation: bring any customer whose rules it may carry back in line. */
+  async function deviceReactivated(deviceId) {
+    const rows = db.prepare("SELECT DISTINCT customer_id FROM suspension_devices WHERE device_id=? AND customer_id IS NOT NULL AND (want='suspended' OR state IN ('deactivated', 'pending'))").all(deviceId);
+    for (const r of rows) { try { await enforceCustomer(r.customer_id); } catch (e) { console.warn('suspension after reactivation', deviceId, e.message); } }
+  }
+
   ctx.suspension = {
-    check, runAll, suspend, restore, enforceCustomer, standingFor, routersFor,
+    check, runAll, suspend, restore, enforceCustomer, standingFor, routersFor, deviceReactivated,
     onPayment: async (cid) => { if (cid) await check(cid); }
   };
   ctx.jobs.runSuspensions = runAll;
   if (process.env.SUSPEND !== 'off' && process.env.DEMO_MODE !== '1') {
     const t = setInterval(() => runAll().catch(e => console.warn('suspension pass:', e.message)), 60 * 60000);
     if (t.unref) t.unref();
+    setInterval(() => retryPending().catch(e => console.warn('suspension retries:', e.message)), 60000).unref();
     setTimeout(() => runAll().catch(() => {}), 90000).unref?.();
   }
 
@@ -332,6 +422,10 @@ h1{font-size:22px;margin:0 0 4px}.sub{color:#5f6b76;margin:0}.inv{display:flex;j
     const devs = db.prepare(`SELECT sd.*, d.name AS device_name FROM suspension_devices sd LEFT JOIN devices d ON d.id=sd.device_id`).all();
     const devFor = (cid) => devs.filter(x => x.customer_id === cid);
     res.json({
+      stuck: db.prepare(`SELECT sd.customer_id,c.name AS customer_name,d.name AS device_name,sd.detail,
+        CASE sd.want WHEN 'normal' THEN 'restore' ELSE 'suspend' END AS kind FROM suspension_devices sd
+        JOIN customers c ON c.id=sd.customer_id JOIN devices d ON d.id=sd.device_id
+        WHERE c.archived_at IS NULL AND d.archived_at IS NULL AND sd.state='pending' AND ((sd.want='normal' AND sd.attempts>=3) OR (sd.want='suspended' AND sd.attempts>=72))`).all(),
       policy: policy(), auto: autoOn(),
       suspended: rows.filter(r => r.suspended_at).map(r => ({ ...r, routers: devFor(r.id) })),
       due: rows.filter(r => !r.suspended_at && (r.standing.due || r.standing.warn || r.standing.late)).sort((a, b) => String(a.standing.suspendOn).localeCompare(String(b.standing.suspendOn))),
@@ -435,7 +529,8 @@ h1{font-size:22px;margin:0 0 4px}.sub{color:#5f6b76;margin:0}.inv{display:flex;j
 
   app.get('/api/suspension/settings', requireNoc, (req, res) => {
     res.json({ auto: autoOn(), ...policy(), garden: garden(), garden_setting: getSetting('suspend_garden') || '',
-      captive_port: CAPTIVE_PORT, captive_redirect_ip: getSetting('captive_redirect_ip') || '', public_base_url: pubBase() });
+      captive_port: CAPTIVE_PORT, captive_redirect_ip: getSetting('captive_redirect_ip') || '', public_base_url: pubBase(),
+      today: today(), time_zone: businessTimeZone() });
   });
   app.put('/api/suspension/settings', requireNoc, (req, res) => {
     const b = req.body || {};
