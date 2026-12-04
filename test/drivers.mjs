@@ -520,22 +520,21 @@ let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(
 
   // ---- backup: the prerequisite ----
   {
+    const archive = (await import("node:zlib")).gzipSync("fake-tar-content");
     const ran = [];
     const t = {
       kind: 'ssh', endpoint: 'ssh://t',
       async call() { return { ok: false, code: 4, error: 'nf' }; },
-      async run(argv) {
-        ran.push(argv[0]);
-        if (argv[0] === 'sysupgrade') return { ok: true, data: '' };
-        if (argv[0] === 'base64') return { ok: true, data: Buffer.from('fake-tar-content').toString('base64') };
-        return { ok: true, data: '' };
+      async run(argv, opts) {
+        ran.push(argv.join(' '));
+        return { ok: opts.binary, data: archive };
       }
     };
     const d = createDriver({ mgmt_address: '10.0.0.1', admin_password: 'x' }, { transport: t });
     const b = await d.configBackup();
     ok(b.format === 'tar.gz' && b.base64, 'a config backup comes back as a tar');
-    ok(Buffer.from(b.base64, 'base64').toString() === 'fake-tar-content', 'and round-trips intact');
-    ok(ran.includes('sysupgrade') && ran.includes('rm'), 'made with sysupgrade -b, and the temp file is cleaned up');
+    ok(Buffer.from(b.base64, 'base64').equals(archive) && b.bytes === archive.length, 'and round-trips intact');
+    ok(ran.join() === 'sysupgrade -b -', 'streams the backup without a temporary file or base64 utility');
 
     // No shell means no backup — and that must be said, not silently skipped, because a write path
     // without an undo is the thing this exists to prevent.

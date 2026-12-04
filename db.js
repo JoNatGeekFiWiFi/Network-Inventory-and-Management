@@ -38,6 +38,7 @@ export function isEmpty() {
 export function migrate() {
   const has = (t, c) => db.prepare(`PRAGMA table_info(${t})`).all().some(col => col.name === c);
   const ensure = (t, c, def) => { if (!has(t, c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${def}`); };
+  ensure('devices', 'carrier_observation', 'TEXT');
   ensure('accounts', 'sub_account', 'TEXT');
   ensure('accounts', 'pin', 'TEXT');
   ensure('accounts', 'email', 'TEXT');
