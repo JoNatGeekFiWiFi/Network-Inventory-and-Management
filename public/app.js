@@ -1621,22 +1621,19 @@ async function renderDevice(id) {
   if (d.management_mode !== 'provider') loadMonitoringCards(d, capable);
 }
 
-// ---------- Resources, Wi-Fi sessions, speed test, configuration templates ----------
+// ---------- Resources, speed test, configuration templates ----------
 let _resChart = null;
 function loadMonitoringCards(d, capable) {
   const box = $('#monCards'); if (!box) return;
-  const hasWifi = capable('wifiClients') && !!d.wifi_json;
   box.innerHTML = `
     <div class="card"><div class="hd"><h2><i class="ti ti-cpu"></i> CPU, memory &amp; storage</h2><div class="seg" style="flex:none" id="resrng">
       <button class="segbtn" data-r="1h" onclick="setResRange('1h')">1h</button><button class="segbtn on" data-r="24h" onclick="setResRange('24h')">24h</button><button class="segbtn" data-r="7d" onclick="setResRange('7d')">7d</button></div></div>
       <div style="padding:0 14px 14px"><div style="position:relative;height:170px"><canvas id="reschart"></canvas></div>
       <div class="help" id="reshelp">Read every five minutes · <a class="iplink" href="/api/devices/${d.id}/export/resources.csv?range=7d">CSV</a>${isPriv() ? ` · <a class="iplink" href="#" onclick="resNow(${d.id});return false">read now</a>` : ''}</div></div></div>
-    ${hasWifi && isPriv() ? `<div class="card"><div class="hd"><h2><i class="ti ti-history"></i> Wi-Fi sessions</h2><a class="btn sm" href="/api/devices/${d.id}/export/wifi-sessions.csv?range=30d">CSV</a></div><div id="wsess"><div class="loading" style="padding:10px">Loading…</div></div></div>` : ''}
     ${isPriv() ? `<div class="card"><div class="hd"><h2><i class="ti ti-gauge"></i> Speed test</h2><button class="btn sm" onclick="runSpeedTest(${d.id})"><i class="ti ti-player-play"></i> Run now</button></div><div id="stests"></div></div>` : ''}
     ${isPriv() ? `<div class="card"><div class="hd"><h2><i class="ti ti-template"></i> Configuration templates</h2><span id="cfgPill"></span></div><div id="cfgBody"><div class="loading" style="padding:10px">Loading…</div></div></div>` : ''}`;
   window._resDev = d.id;
   setResRange('24h');
-  if (hasWifi && isPriv()) loadWifiSessions(d.id);
   if (isPriv()) { loadSpeedTests(d.id); loadDeviceConfig(d.id); }
 }
 async function setResRange(range) {
@@ -3122,6 +3119,13 @@ async function renderSettings() {
       ${field('Management overlay range (scopes auto-enabled SSH)', 'mgmt_overlay_cidr', s.mgmt_overlay_cidr, { mono: true, ph: 'e.g. 10.241.0.0/16 — blank = derive /16 from the device IP' })}
       <div style="display:flex;gap:10px;margin-top:12px"><button class="btn primary" onclick="saveSettings()"><i class="ti ti-check"></i> Save</button></div>
     </div>
+    <div class="card" style="padding:16px" id="compliance">
+      <h2 style="margin-bottom:12px"><i class="ti ti-shield-check"></i> Router setting compliance</h2>
+      <div class="help">Baseline device settings verified once per router reboot (tracked via a volatile boot stamp in <span class="mono">/tmp/run</span>).</div>
+      <label class="row" style="cursor:pointer;padding:8px 0;border-top:.5px solid var(--border);margin-top:10px"><input type="checkbox" id="gnssBoot" ${s.gnss_enable_on_boot !== false ? 'checked' : ''} style="width:auto"/>
+        <div style="flex:1"><div>Enable cellular GNSS / GPS once per reboot</div><div class="small sec-muted">On managed OpenWrt cellular routers, ensure the modem's GNSS engine (<span class="mono">AT+QGPS=1</span>) is turned on once per boot so on-demand GPS polling has a satellite fix ready.</div></div></label>
+      <div style="display:flex;gap:10px;margin-top:12px"><button class="btn primary" onclick="saveSettings()"><i class="ti ti-check"></i> Save</button></div>
+    </div>
     <div class="card" style="padding:16px" id="prov">
       <h2 style="margin-bottom:12px"><i class="ti ti-rocket"></i> Zero-touch provisioning</h2>
       ${field('Public server URL', 'public_base_url', s.public_base_url, { mono: true, ph: 'https://management.geekitek.com' })}
@@ -3436,6 +3440,7 @@ async function saveSettings() {
   const z = collect('#zt'), w = collect('#wg'), bk = collect('#bak');
   const d = Object.assign({}, z, w, bk);
   if ($('#backupSsh')) d.backup_enable_ssh = $('#backupSsh').checked;
+  if ($('#gnssBoot')) d.gnss_enable_on_boot = $('#gnssBoot').checked;
   if (!d.zt_api_token) delete d.zt_api_token; // blank = keep existing
   try { await api('/settings', { method: 'PUT', body: JSON.stringify(d) }); toast('Saved'); renderSettings(); } catch (e) { toast(e.message); }
 }
@@ -4122,7 +4127,7 @@ async function renderDeviceWifi(id) {
     <div class="crumb" onclick="location.hash='#/device/${id}'"><i class="ti ti-chevron-left"></i> ${esc(d.name)}</div>
     <div class="head"><div class="t"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h1><i class="ti ti-wifi"></i> WiFi</h1></div>
       <div class="small sec-muted" style="margin-top:3px">${esc(d.name)} · ${esc(d.mgmt_address || 'no management IP')}${wifi && wifi.system ? ' · ' + esc(wifi.system) : ''}</div></div>
-      <button class="btn" onclick="loadWifiClients(${id})"><i class="ti ti-refresh"></i> Refresh</button></div>
+      <button class="btn" onclick="loadWifiClients(${id});loadWifiSessions(${id})"><i class="ti ti-refresh"></i> Refresh</button></div>
 
     <div class="card" style="margin-top:14px"><div class="hd"><h2><i class="ti ti-access-point"></i> Networks</h2>
       <button class="btn sm" onclick="manageWifi(${id})" title="Show the live WiFi names/passwords from the router and edit them (reveal is logged)"><i class="ti ti-eye"></i> Reveal &amp; edit</button></div>
@@ -4133,8 +4138,11 @@ async function renderDeviceWifi(id) {
 
     <div class="card"><div class="hd"><h2><i class="ti ti-devices"></i> Connected clients</h2></div>
       <div id="wifiClients"><div class="row muted">Loading clients…</div></div>
-      <div class="help" style="padding:8px 14px">Live association table · weakest signal first. Guide: <b style="color:var(--success)">≥ −60 dBm</b> good · <b style="color:var(--warning)">−60 to −72</b> fair · <b style="color:var(--danger)">&lt; −72</b> weak.</div></div>`;
+      <div class="help" style="padding:8px 14px">Live association table · weakest signal first. Guide: <b style="color:var(--success)">≥ −60 dBm</b> good · <b style="color:var(--warning)">−60 to −72</b> fair · <b style="color:var(--danger)">&lt; −72</b> weak.</div></div>
+
+    <div class="card"><div class="hd"><h2><i class="ti ti-history"></i> Wi-Fi sessions</h2><a class="btn sm" href="/api/devices/${id}/export/wifi-sessions.csv?range=30d">CSV</a></div><div id="wsess"><div class="loading" style="padding:10px">Loading…</div></div></div>`;
   loadWifiClients(id);
+  loadWifiSessions(id);
 }
 async function loadWifiClients(id) {
   const body = $('#wifiClients'); if (!body) return;

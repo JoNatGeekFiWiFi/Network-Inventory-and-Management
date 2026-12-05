@@ -1389,5 +1389,40 @@ let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(
   for (const id of [ow, un, ros, noAddr, kat]) await call('/api/devices/' + id, { method: 'DELETE' });
 }
 
+// ---- OpenWrt per-reboot setting compliance (GNSS enable + serial AT fallback) ----
+{
+  const { pollGps, ensureOpenWrtCompliance, COMPLIANCE_STAMP } = await import('../lib/openwrt-gps.js');
+
+  let gpsState = 0, stamp = null, atCalls = 0, luaCalls = 0;
+  const runWedged = async (argv) => {
+    if (argv[0] === 'cat' && argv[1] === COMPLIANCE_STAMP) return stamp ? { ok: true, data: stamp } : { ok: false, data: '' };
+    if (argv[0] === 'sh' && argv[5] === COMPLIANCE_STAMP) { stamp = argv[4]; return { ok: true, data: '' }; }
+    if (argv[0] === 'get_modem_bus.lua') return { ok: true, data: '0001:01:00.0,1-1.2\n' };
+    if (argv[0] === 'gl_modem') { atCalls++; return { ok: false, data: '' }; }
+    if (argv[0] === 'lua') {
+      luaCalls++;
+      const s = argv[2];
+      if (s.includes('AT+QGPS?')) return { ok: true, data: `+QGPS: ${gpsState}\nOK\n` };
+      if (s.includes('AT+QGPS=1')) { gpsState = 1; return { ok: true, data: 'OK\n' }; }
+      if (s.includes('AT+QGPSLOC=2')) return { ok: true, data: '+QGPSLOC: 183000.0,33.4484,-112.0740,0.8,331.0,2,0.0,0.0,0.0,041226,07\nOK\n' };
+    }
+    return { ok: true, data: '' };
+  };
+
+  const c1 = await ensureOpenWrtCompliance(runWedged, { gnss_enable_on_boot: true });
+  ok(c1.ok && !c1.cached && gpsState === 1 && stamp === 'gnss=1' && luaCalls >= 3, 'per-reboot compliance enables GNSS via serial fallback when gl_modem times out and writes boot stamp');
+
+  const luaBefore = luaCalls, atBefore = atCalls;
+  const c2 = await ensureOpenWrtCompliance(runWedged, { gnss_enable_on_boot: true });
+  ok(c2.ok && c2.cached && luaCalls === luaBefore && atCalls === atBefore, 'subsequent checks in the same boot see the /tmp/run stamp and skip modem AT calls');
+
+  stamp = null; gpsState = 0;
+  const c3 = await ensureOpenWrtCompliance(runWedged, { gnss_enable_on_boot: true });
+  ok(c3.ok && !c3.cached && gpsState === 1 && stamp === 'gnss=1', 'after a reboot clears /tmp/run, compliance re-enables GNSS once');
+
+  const fix = await pollGps(runWedged);
+  ok(fix.fix === 2 && fix.satellites === 7 && fix.utc === '2026-12-04T18:30:00Z', 'pollGps succeeds through serial AT fallback when gl_modem is wedged');
+}
+
 console.log(`RESULT: ${pass} passed, ${fail} failed`);
 if (fail) process.exitCode = 1;

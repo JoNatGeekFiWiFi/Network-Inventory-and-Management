@@ -7,6 +7,7 @@ import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { driverFor, platformOf, can } from '../lib/drivers/index.js';
 import { sshExec } from '../lib/sshexec.js';
+import { ensureOpenWrtCompliance } from '../lib/openwrt-gps.js';
 import {
   parseRosResource, parseOwResource, restarted, diffSessions, parseOuiCsv, vendorOf,
   mbps, parseRosFetch, parseOwFetch, toCsv
@@ -420,6 +421,14 @@ export default function registerMonitoring(app, ctx) {
   async function everyFiveMinutes(d) {
     if (!['routeros', 'openwrt'].includes(platformOf(d))) return;
     try { await sampleResources(d); } catch {}
+    if (platformOf(d) === 'openwrt') {
+      try {
+        await ensureOpenWrtCompliance(async (argv) => {
+          const r = await sshExec({ host: d.mgmt_address, username: d.admin_username || 'root', password: d.admin_password, timeoutMs: 6000, argv });
+          return { ok: r.ok, data: r.stdout };
+        }, { gnss_enable_on_boot: getSetting('gnss_enable_on_boot') !== '0' });
+      } catch {}
+    }
     if (can(d, 'wifiClients') && d.wifi_json) { try { await sampleWifi(d); } catch {} }
   }
   async function hourly() {
