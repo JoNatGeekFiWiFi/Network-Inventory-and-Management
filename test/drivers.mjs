@@ -1391,7 +1391,14 @@ let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log(
 
 // ---- OpenWrt per-reboot setting compliance (GNSS enable + serial AT fallback) ----
 {
-  const { pollGps, ensureOpenWrtCompliance, COMPLIANCE_STAMP } = await import('../lib/openwrt-gps.js');
+  const { pollGps, ensureOpenWrtCompliance, luaSerialAt, COMPLIANCE_STAMP } = await import('../lib/openwrt-gps.js');
+
+  // The Lua is passed to `lua -e`, so a raw newline inside a Lua string literal is a syntax
+  // error the router reports only as "unfinished string". Caught in production once; assert here.
+  {
+    const lua = luaSerialAt('AT+QGPS?');
+    ok(!/print\(table\.concat\(out, "[^\\]/.test(lua), 'the generated Lua has no raw newline inside a string literal');
+  }
 
   let gpsState = 0, stamp = null, atCalls = 0, luaCalls = 0;
   const runWedged = async (argv) => {
