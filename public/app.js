@@ -3119,6 +3119,13 @@ async function renderSettings() {
       ${field('Management overlay range (scopes auto-enabled SSH)', 'mgmt_overlay_cidr', s.mgmt_overlay_cidr, { mono: true, ph: 'e.g. 10.241.0.0/16 — blank = derive /16 from the device IP' })}
       <div style="display:flex;gap:10px;margin-top:12px"><button class="btn primary" onclick="saveSettings()"><i class="ti ti-check"></i> Save</button></div>
     </div>
+    <div class="card" style="padding:16px" id="compliance">
+      <h2 style="margin-bottom:12px"><i class="ti ti-shield-check"></i> Router setting compliance</h2>
+      <div class="help">Baseline device settings verified once per router reboot (tracked via a volatile boot stamp in <span class="mono">/tmp/run</span>).</div>
+      <label class="row" style="cursor:pointer;padding:8px 0;border-top:.5px solid var(--border);margin-top:10px"><input type="checkbox" id="gnssBoot" ${s.gnss_enable_on_boot !== false ? 'checked' : ''} style="width:auto"/>
+        <div style="flex:1"><div>Enable cellular GNSS / GPS once per reboot</div><div class="small sec-muted">On managed OpenWrt cellular routers, ensure the modem's GNSS engine (<span class="mono">AT+QGPS=1</span>) is turned on once per boot so on-demand GPS polling has a satellite fix ready.</div></div></label>
+      <div style="display:flex;gap:10px;margin-top:12px"><button class="btn primary" onclick="saveSettings()"><i class="ti ti-check"></i> Save</button></div>
+    </div>
     <div class="card" style="padding:16px" id="prov">
       <h2 style="margin-bottom:12px"><i class="ti ti-rocket"></i> Zero-touch provisioning</h2>
       ${field('Public server URL', 'public_base_url', s.public_base_url, { mono: true, ph: 'https://management.geekitek.com' })}
@@ -3433,6 +3440,7 @@ async function saveSettings() {
   const z = collect('#zt'), w = collect('#wg'), bk = collect('#bak');
   const d = Object.assign({}, z, w, bk);
   if ($('#backupSsh')) d.backup_enable_ssh = $('#backupSsh').checked;
+  if ($('#gnssBoot')) d.gnss_enable_on_boot = $('#gnssBoot').checked;
   if (!d.zt_api_token) delete d.zt_api_token; // blank = keep existing
   try { await api('/settings', { method: 'PUT', body: JSON.stringify(d) }); toast('Saved'); renderSettings(); } catch (e) { toast(e.message); }
 }

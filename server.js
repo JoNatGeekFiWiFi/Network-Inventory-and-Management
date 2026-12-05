@@ -4,7 +4,7 @@
 import { reconcileRouterOSBlocklist } from './lib/routeros-blocklist.js';
 import { DEMO } from './lib/demoguard.js';
 import express from 'express';
-import { pollGps } from './lib/openwrt-gps.js';
+import { pollGps, ensureOpenWrtCompliance } from './lib/openwrt-gps.js';
 import { observedBilling } from './lib/carrier-observation.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname, sep } from 'node:path';
@@ -549,6 +549,7 @@ app.get('/api/settings', requireNoc, (req, res) => {
     wg_server_pub: getSetting('wg_server_pub') || '',
     backup_upload_base: getSetting('backup_upload_base') || '',
     backup_enable_ssh: getSetting('backup_enable_ssh') !== '0',
+    gnss_enable_on_boot: getSetting('gnss_enable_on_boot') !== '0',
     mgmt_overlay_cidr: getSetting('mgmt_overlay_cidr') || '',
     public_base_url: getSetting('public_base_url') || '',
     allow_auto_enroll: getSetting('allow_auto_enroll') === '1',
@@ -617,6 +618,7 @@ app.put('/api/settings', requireNoc, (req, res) => {
   }
   for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
   if (b.backup_enable_ssh !== undefined) setSetting('backup_enable_ssh', b.backup_enable_ssh ? '1' : '0');
+  if (b.gnss_enable_on_boot !== undefined) setSetting('gnss_enable_on_boot', b.gnss_enable_on_boot ? '1' : '0');
   for (const k of ['invoice_terms', 'recurring_invoice_terms']) if (b[k] !== undefined) setSetting(k, String(b[k])); // multi-line, don't trim internal formatting
   if (b.smtp_secure !== undefined) setSetting('smtp_secure', b.smtp_secure ? '1' : '0');
   if (b.smtp_pass) setSetting('smtp_pass', String(b.smtp_pass));
@@ -724,6 +726,9 @@ async function pollViaDriver(d, key) {
   if (!d.admin_password) throw Object.assign(new Error('Add an admin password (and username) for this device first'), { http: 400 });
 
   const driver = await driverFor(d, { sshExec });
+  if (!DEMO && key === 'openwrt' && driver.run) {
+    try { await ensureOpenWrtCompliance((argv) => driver.run(argv, { timeoutMs: 6000 }), { gnss_enable_on_boot: getSetting('gnss_enable_on_boot') !== '0' }); } catch {}
+  }
   const out = await driver.poll();
   const ifaces = out.interfaces || [];
 
@@ -946,10 +951,12 @@ app.post('/api/devices/:id/gps', requireNoc, async (req,res) => {
   if (DEMO || d.archived_at || platformOf(d)!=='openwrt' || d.management_mode!=='platform' || !d.mgmt_address || !d.admin_password)
     return res.status(400).json({error:'GPS needs a managed OpenWrt device with SSH credentials'});
   try {
-    const gps = await pollGps(async argv => {
-      const r = await sshExec({host:d.mgmt_address, username:d.admin_username || 'root', password:d.admin_password, argv});
+    const run = async argv => {
+      const r = await sshExec({host:d.mgmt_address, username:d.admin_username || 'root', password:d.admin_password, timeoutMs:6000, argv});
       return {ok:r.ok,data:r.stdout};
-    });
+    };
+    await ensureOpenWrtCompliance(run, { gnss_enable_on_boot: getSetting('gnss_enable_on_boot') !== '0' });
+    const gps = await pollGps(run);
     audit(req,'poll-gps','device#'+d.id,'On-demand GPS fix');
     res.json(gps);
   } catch(e) { res.status(502).json({error:e.message}); }
