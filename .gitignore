@@ -54,3 +54,9 @@ az_spans_*.json
 # `git add -A`, so without these lines the next push after local testing would have published them.
 /uploads/
 /backups/
+# RouterOS .npk packages pulled from MikroTik (tools/fetch-routeros-packages.mjs). Binaries, tens
+# of MB each, refetchable and checksum-verified — they belong on the data volume, not in git.
+/packages/
+*.npk
+# Agent/tooling scratch (compile caches, throwaway test DBs). Not part of the application.
+/.openclaw/

@@ -11,6 +11,7 @@ import net from "node:net";
 import { r2 } from "../lib/core.js";
 import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
 import { sshExec } from "../lib/sshexec.js";
+import { buildRouterOS, settingsFrom } from "../lib/defaultconfig/index.js";
 
 export default function registerNetwork(app, ctx) {
   const { db, N, audit, requireNoc, isPriv, role, getSetting, setSetting,
@@ -612,7 +613,96 @@ export default function registerNetwork(app, ctx) {
     audit(req, 'edit', 'settings', 'regenerated provision token');
     res.json({ ok: true });
   });
-  // Phone-home restore: a freshly-reset router fetches its saved config by serial (token-gated, no session)
+  // ---- zero-touch provisioning (schema 2): generated config, not a restored backup ----
+  //
+  // The old restore-by-backup path could not work: a RouterOS export contains no users or
+  // passwords (MikroTik manual, "Export the configuration"), so a reset router restored from one
+  // came back configured and unreachable. These endpoints generate the configuration from what
+  // the platform knows instead, so credentials are included.
+
+  const deviceWithModel = (where, arg) => db.prepare(`
+    SELECT d.*, m.model AS model_name, m.has_wifi, m.has_cellular
+    FROM devices d LEFT JOIN device_models m ON m.id = d.model_id
+    WHERE ${where}`).get(arg);
+
+  const genSettings = () => settingsFrom((k) => getSetting(k));
+
+  // Stage 1 preview: the .rsc installed as custom-script via netinstall script-file.
+  app.get('/api/devices/:id/default-config', requireNoc, (req, res) => {
+    const d = deviceWithModel('d.id=?', req.params.id);
+    if (!d) return res.status(404).json({ error: 'not found' });
+    if (platformOf(d) !== 'routeros') return res.status(400).json({ error: 'Default-config generation is RouterOS-only today' });
+    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { comment: 'preview' });
+    audit(req, 'config_read', 'device#' + d.id, 'default-config preview');
+    // The download is the bootstrap (that is what gets installed); the checks cover both artifacts.
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    if (!r.ok) {
+      res.setHeader('X-NetInv-Checks', 'failed');
+      return res.status(409).send('# REFUSED — the generated configuration failed its own safety checks\n# ' +
+        [...r.bootstrap.errors, ...r.configuration.errors].join('\n# ') + '\n\n' + r.bootstrap.text);
+    }
+    res.setHeader('X-NetInv-Checks', 'ok');
+    res.setHeader('Content-Disposition', `attachment; filename="${(d.name || 'router').replace(/[^a-z0-9_-]+/gi, '_')}-default.rsc"`);
+    res.send(r.bootstrap.text);
+  });
+
+  // Full preview as JSON: both artifacts, the checks, the port plan and the overlay decision.
+  // This is what a human reviews before a router is taken to a bench.
+  app.get('/api/devices/:id/default-config/preview', requireNoc, (req, res) => {
+    const d = deviceWithModel('d.id=?', req.params.id);
+    if (!d) return res.status(404).json({ error: 'not found' });
+    if (platformOf(d) !== 'routeros') return res.status(400).json({ error: 'Preview is RouterOS-only today' });
+    const s = genSettings();
+    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, s, {});
+    audit(req, 'config_read', 'device#' + d.id, 'default-config preview (json)');
+    res.json({
+      device: { id: d.id, name: d.name, serial: d.serial || null, model: d.model_name || null },
+      settings_ready: { public_base_url: !!s.publicBaseUrl, provision_token: !!s.provisionToken, wg_endpoint: !!s.wgEndpoint },
+      ...r
+    });
+  });
+
+  // Stage 2: what a freshly-reset router fetches by serial. Token-gated, no session, never
+  // served for an archived device.
+  app.get('/provision/config/:serial', (req, res) => {
+    const token = getSetting('provision_token');
+    if (!token || req.query.token !== token) return res.status(403).type('text/plain').send('# forbidden');
+    const serial = String(req.params.serial || '').replace(/\.rsc$/i, '').trim();
+    if (!serial) return res.status(400).type('text/plain').send('# no serial');
+    const d = deviceWithModel('d.serial=? COLLATE NOCASE', serial);
+    if (!d || d.archived_at) {
+      try { audit({ user: { email: 'router:' + serial } }, 'provision_miss', 'serial#' + serial, 'no active device'); } catch {}
+      return res.status(404).type('text/plain').send('# unknown device');
+    }
+    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), {});
+    if (!r.ok) {
+      // Serving a configuration that failed its own checks is how a router comes back broken.
+      try { audit({ user: { email: 'router:' + serial } }, 'provision_refused', 'device#' + d.id,
+        [...r.bootstrap.errors, ...r.configuration.errors].join('; ').slice(0, 300)); } catch {}
+      return res.status(409).type('text/plain').send('# refused: configuration failed checks');
+    }
+    try { audit({ user: { email: 'router:' + serial } }, 'provision_config', 'device#' + d.id, 'served generated stage 2'); } catch {}
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(r.configuration.text);
+  });
+
+  // Applied-ack: the router proves it is alive after applying, which is what lets the platform
+  // report a reset as recovered rather than guessing.
+  app.get('/provision/ack/:serial', (req, res) => {
+    const token = getSetting('provision_token');
+    if (!token || req.query.token !== token) return res.status(403).type('text/plain').send('# forbidden');
+    const serial = String(req.params.serial || '').trim();
+    const d = db.prepare('SELECT id, name FROM devices WHERE serial=? COLLATE NOCASE AND archived_at IS NULL').get(serial);
+    if (!d) return res.status(404).type('text/plain').send('# unknown device');
+    db.prepare("UPDATE devices SET last_polled=COALESCE(last_polled, datetime('now')) WHERE id=?").run(d.id);
+    try { audit({ user: { email: 'router:' + serial } }, 'provision_ack', 'device#' + d.id, 'configuration applied'); } catch {}
+    res.type('text/plain').send('# ok');
+  });
+
+  // Phone-home restore (legacy): a freshly-reset router fetches its saved BACKUP by serial.
+  // Kept so existing default configs keep working, but it cannot restore credentials — the
+  // generator now points new units at /provision/config/:serial instead.
   app.get('/provision/:serial', (req, res) => {
     const token = getSetting('provision_token');
     if (!token || req.query.token !== token) return res.status(403).type('text/plain').send('# forbidden');
@@ -627,118 +717,6 @@ export default function registerNetwork(app, ctx) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Length', statSync(fp).size);
     createReadStream(fp).pipe(res);
-  });
-  // Build the Netinstall default-config .rsc for a device (NOC)
-  function renderDefaultConfig(d) {
-    const pub = (getSetting('public_base_url') || '').replace(/\/+$/, '');
-    const token = getSetting('provision_token') || '';
-    const q = s => String(s == null ? '' : s).replace(/"/g, '');
-    const L = [];
-    L.push('# ============================================================');
-    L.push('# NetInv default configuration for ' + q(d.name));
-    L.push('# Load this as the DEFAULT CONFIG via Netinstall so it survives the reset button.');
-    L.push('# On boot it phones home by serial number and restores the latest saved backup.');
-    L.push('# Generated ' + new Date().toISOString());
-    L.push('# ============================================================');
-    L.push('/system identity set name="' + q(d.name) + '"');
-    L.push('');
-    L.push('# --- WAN + LAN + NAT (minimal connectivity so the unit can phone home; full config arrives via restore) ---');
-    L.push('/ip dhcp-client add interface=ether1 disabled=no comment="WAN"');
-    L.push('/interface bridge add name=bridge-lan');
-    L.push(':foreach i in=[/interface ethernet find where name!="ether1"] do={ /interface bridge port add bridge=bridge-lan interface=$i }');
-    L.push('/ip address add address=192.168.88.1/24 interface=bridge-lan');
-    L.push('/ip pool add name=lan-pool ranges=192.168.88.10-192.168.88.254');
-    L.push('/ip dhcp-server add name=lan-dhcp interface=bridge-lan address-pool=lan-pool disabled=no');
-    L.push('/ip dhcp-server network add address=192.168.88.0/24 gateway=192.168.88.1 dns-server=1.1.1.1,8.8.8.8');
-    L.push('/ip firewall nat add chain=srcnat action=masquerade out-interface=ether1 comment="netinv default NAT"');
-    L.push('');
-    L.push('# --- WiFi (wifiwave2 — applies to all radios; e.g. hAP ax2) ---');
-    if (d.factory_wifi_ssid && d.factory_wifi_password) {
-      L.push(':do {');
-      L.push('  :foreach w in=[/interface/wifi find] do={');
-      L.push('    /interface/wifi set $w disabled=no configuration.mode=ap configuration.ssid="' + q(d.factory_wifi_ssid) + '" security.authentication-types=wpa2-psk,wpa3-psk security.passphrase="' + q(d.factory_wifi_password) + '"');
-      L.push('    /interface/bridge/port add bridge=bridge-lan interface=$w');
-      L.push('  }');
-      L.push('} on-error={}');
-    } else {
-      L.push('# (set the device\'s Factory WiFi SSID + password to include WiFi here)');
-    }
-    L.push('');
-    L.push('# --- users ---');
-    if (d.admin_password) L.push('/user set [find name=admin] password="' + q(d.admin_password) + '"');
-    if (d.admin_username && d.admin_username !== 'admin' && d.admin_password) L.push('/user add name="' + q(d.admin_username) + '" password="' + q(d.admin_password) + '" group=full');
-    if (d.tech_username && d.tech_password) L.push('/user add name="' + q(d.tech_username) + '" password="' + q(d.tech_password) + '" group=read');
-    L.push('');
-    L.push('# --- firewall baseline + netinv blocklist ---');
-    L.push('/ip firewall filter add chain=input action=accept connection-state=established,related comment="netinv base"');
-    L.push('/ip firewall filter add chain=input action=drop connection-state=invalid');
-    L.push('/ip firewall filter add chain=input action=drop src-address-list=netinv-blocklist comment="netinv auto-block"');
-    L.push('/ip firewall filter add chain=input action=accept protocol=icmp');
-    L.push('/ip firewall filter add chain=input action=accept in-interface=bridge-lan comment="allow LAN"');
-    if (d.mgmt_overlay === 'WireGuard') L.push('/ip firewall filter add chain=input action=accept in-interface=wg-mgmt comment="allow mgmt overlay"');
-    L.push('/ip firewall filter add chain=input action=drop in-interface=ether1 comment="drop other WAN input"');
-    L.push('');
-    // WireGuard management overlay (only if provisioned) — optional; AX2 manages over WAN/HTTPS instead
-    if (d.mgmt_overlay === 'WireGuard' && d.wg_private_key && d.mgmt_address) {
-      const hubPub = getSetting('wg_server_pub') || '';
-      const ep = getSetting('wg_endpoint') || '';
-      const epHost = ep.split(':')[0] || '';
-      const epPort = ep.split(':')[1] || '51820';
-      L.push('# --- WireGuard management overlay ---');
-      L.push('/interface wireguard add name=wg-mgmt private-key="' + q(d.wg_private_key) + '"');
-      if (hubPub && epHost) L.push('/interface wireguard peers add interface=wg-mgmt public-key="' + q(hubPub) + '" endpoint-address=' + q(epHost) + ' endpoint-port=' + q(epPort) + ' allowed-address=0.0.0.0/0 persistent-keepalive=25s');
-      L.push('/ip address add address=' + q(d.mgmt_address) + '/32 interface=wg-mgmt');
-      L.push('');
-    }
-    // Phone-home: install assigned packages, then restore latest backup — by serial, over WAN/HTTPS (no overlay needed)
-    const pkgs = db.prepare('SELECT p.* FROM device_packages dp JOIN packages p ON p.id=dp.package_id WHERE dp.device_id=? ORDER BY p.name').all(d.id);
-    if (pub && token) {
-      L.push('# --- phone-home: packages + config restore (by serial number, survives resets) ---');
-      L.push('/system script add name=netinv-init owner=admin dont-require-permissions=no source={');
-      L.push('    :local n 0');
-      L.push('    :while ($n < 30 && [:len [/ip route find where dst-address="0.0.0.0/0" active=yes]] = 0) do={ :delay 2s; :set n ($n + 1) }');
-      L.push('    :local serial [/system routerboard get serial-number]');
-      if (pkgs.length) {
-        L.push('    # install assigned packages not already present, then reboot to apply');
-        L.push('    :local need false');
-        for (const p of pkgs) {
-          const pname = q(p.name || (p.filename || '').replace(/\.npk$/i, '').split('-')[0]);
-          const fn = q(p.filename || (pname + '.npk'));
-          const purl = pub + '/provision/pkg/' + p.id + '?token=' + token;
-          L.push('    :if ([:len [/system package find where name="' + pname + '"]] = 0) do={ :do { /tool fetch url="' + purl + '" mode=https dst-path="' + fn + '"; :set need true } on-error={} }');
-        }
-        L.push('    :if ($need) do={ :delay 2s; /system reboot }');
-      }
-      L.push('    # restore the latest saved backup for this serial (if any)');
-      L.push('    :local url ("' + pub + '/provision/" . $serial . "?token=' + token + '")');
-      L.push('    :do {');
-      L.push('        /tool fetch url=$url mode=https dst-path=netinv-restore.rsc');
-      L.push('        :delay 3s');
-      L.push('        :if ([:len [/file find where name="netinv-restore.rsc"]] > 0) do={');
-      L.push('            :if ([/file get [find name="netinv-restore.rsc"] size] > 40) do={');
-      L.push('                /import file-name=netinv-restore.rsc');
-      L.push('                /system scheduler remove [find where name="netinv-init"]');
-      L.push('            }');
-      L.push('            /file remove [find where name="netinv-restore.rsc"]');
-      L.push('        }');
-      L.push('    } on-error={}');
-      L.push('}');
-      L.push('/system scheduler add name=netinv-init start-time=startup interval=0 on-event="/system script run netinv-init" comment="netinv phone-home: packages + restore"');
-    } else {
-      L.push('# NOTE: set Settings -> Zero-touch provisioning (public URL + token) to embed the phone-home script.');
-    }
-    L.push('');
-    return L.join('\n');
-  }
-  app.get('/api/devices/:id/default-config', requireNoc, (req, res) => {
-    const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
-    if (!d) return res.status(404).json({ error: 'not found' });
-    if (!getSetting('public_base_url') || !getSetting('provision_token')) return res.status(400).json({ error: 'Set Settings → Provisioning (public URL) and save first' });
-    const text = renderDefaultConfig(d);
-    audit(req, 'config_read', 'device#' + d.id, 'default-config .rsc');
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${(d.name || 'router').replace(/[^a-z0-9_-]+/gi, '_')}-default.rsc"`);
-    res.send(text);
   });
 
   // ---- RouterOS package library (.npk) + per-device assignment ----
