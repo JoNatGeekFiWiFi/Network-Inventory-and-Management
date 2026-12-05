@@ -56,5 +56,12 @@ await call('/api/login', { method: 'POST', body: { email: 'admin@geekitek.test',
 }
 // real SPA deep links still serve the app
 ok((await call('/sites')).status === 200, 'extensionless SPA path still serves index.html');
+{
+  const app = (await call('/app.js')).t;
+  const mon = app.slice(app.indexOf('function loadMonitoringCards'), app.indexOf('async function setResRange'));
+  const wifi = app.slice(app.indexOf('async function renderDeviceWifi'), app.indexOf('async function loadWifiClients'));
+  ok(!mon.includes('wsess') && !mon.includes('loadWifiSessions'), 'main hardware page does not render Wi-Fi sessions');
+  ok(wifi.includes('wsess') && wifi.includes('loadWifiSessions'), 'Wi-Fi page renders Wi-Fi sessions');
+}
 
 console.log('\nRESULT:', pass, 'passed,', fail, 'failed'); process.exit(fail ? 1 : 0);

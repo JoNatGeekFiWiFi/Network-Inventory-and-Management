@@ -1621,22 +1621,19 @@ async function renderDevice(id) {
   if (d.management_mode !== 'provider') loadMonitoringCards(d, capable);
 }
 
-// ---------- Resources, Wi-Fi sessions, speed test, configuration templates ----------
+// ---------- Resources, speed test, configuration templates ----------
 let _resChart = null;
 function loadMonitoringCards(d, capable) {
   const box = $('#monCards'); if (!box) return;
-  const hasWifi = capable('wifiClients') && !!d.wifi_json;
   box.innerHTML = `
     <div class="card"><div class="hd"><h2><i class="ti ti-cpu"></i> CPU, memory &amp; storage</h2><div class="seg" style="flex:none" id="resrng">
       <button class="segbtn" data-r="1h" onclick="setResRange('1h')">1h</button><button class="segbtn on" data-r="24h" onclick="setResRange('24h')">24h</button><button class="segbtn" data-r="7d" onclick="setResRange('7d')">7d</button></div></div>
       <div style="padding:0 14px 14px"><div style="position:relative;height:170px"><canvas id="reschart"></canvas></div>
       <div class="help" id="reshelp">Read every five minutes · <a class="iplink" href="/api/devices/${d.id}/export/resources.csv?range=7d">CSV</a>${isPriv() ? ` · <a class="iplink" href="#" onclick="resNow(${d.id});return false">read now</a>` : ''}</div></div></div>
-    ${hasWifi && isPriv() ? `<div class="card"><div class="hd"><h2><i class="ti ti-history"></i> Wi-Fi sessions</h2><a class="btn sm" href="/api/devices/${d.id}/export/wifi-sessions.csv?range=30d">CSV</a></div><div id="wsess"><div class="loading" style="padding:10px">Loading…</div></div></div>` : ''}
     ${isPriv() ? `<div class="card"><div class="hd"><h2><i class="ti ti-gauge"></i> Speed test</h2><button class="btn sm" onclick="runSpeedTest(${d.id})"><i class="ti ti-player-play"></i> Run now</button></div><div id="stests"></div></div>` : ''}
     ${isPriv() ? `<div class="card"><div class="hd"><h2><i class="ti ti-template"></i> Configuration templates</h2><span id="cfgPill"></span></div><div id="cfgBody"><div class="loading" style="padding:10px">Loading…</div></div></div>` : ''}`;
   window._resDev = d.id;
   setResRange('24h');
-  if (hasWifi && isPriv()) loadWifiSessions(d.id);
   if (isPriv()) { loadSpeedTests(d.id); loadDeviceConfig(d.id); }
 }
 async function setResRange(range) {
@@ -4122,7 +4119,7 @@ async function renderDeviceWifi(id) {
     <div class="crumb" onclick="location.hash='#/device/${id}'"><i class="ti ti-chevron-left"></i> ${esc(d.name)}</div>
     <div class="head"><div class="t"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h1><i class="ti ti-wifi"></i> WiFi</h1></div>
       <div class="small sec-muted" style="margin-top:3px">${esc(d.name)} · ${esc(d.mgmt_address || 'no management IP')}${wifi && wifi.system ? ' · ' + esc(wifi.system) : ''}</div></div>
-      <button class="btn" onclick="loadWifiClients(${id})"><i class="ti ti-refresh"></i> Refresh</button></div>
+      <button class="btn" onclick="loadWifiClients(${id});loadWifiSessions(${id})"><i class="ti ti-refresh"></i> Refresh</button></div>
 
     <div class="card" style="margin-top:14px"><div class="hd"><h2><i class="ti ti-access-point"></i> Networks</h2>
       <button class="btn sm" onclick="manageWifi(${id})" title="Show the live WiFi names/passwords from the router and edit them (reveal is logged)"><i class="ti ti-eye"></i> Reveal &amp; edit</button></div>
@@ -4133,8 +4130,11 @@ async function renderDeviceWifi(id) {
 
     <div class="card"><div class="hd"><h2><i class="ti ti-devices"></i> Connected clients</h2></div>
       <div id="wifiClients"><div class="row muted">Loading clients…</div></div>
-      <div class="help" style="padding:8px 14px">Live association table · weakest signal first. Guide: <b style="color:var(--success)">≥ −60 dBm</b> good · <b style="color:var(--warning)">−60 to −72</b> fair · <b style="color:var(--danger)">&lt; −72</b> weak.</div></div>`;
+      <div class="help" style="padding:8px 14px">Live association table · weakest signal first. Guide: <b style="color:var(--success)">≥ −60 dBm</b> good · <b style="color:var(--warning)">−60 to −72</b> fair · <b style="color:var(--danger)">&lt; −72</b> weak.</div></div>
+
+    <div class="card"><div class="hd"><h2><i class="ti ti-history"></i> Wi-Fi sessions</h2><a class="btn sm" href="/api/devices/${id}/export/wifi-sessions.csv?range=30d">CSV</a></div><div id="wsess"><div class="loading" style="padding:10px">Loading…</div></div></div>`;
   loadWifiClients(id);
+  loadWifiSessions(id);
 }
 async function loadWifiClients(id) {
   const body = $('#wifiClients'); if (!body) return;
