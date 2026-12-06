@@ -549,6 +549,43 @@ long-term fix and needs a vendor relationship, (3) is a product decision we have
 confirmation of the terms for shipping a rebranded build. That single email moves us from (1) to
 (2) without any of the kernel work in (3).
 
+### 3.1a-4 Modifying GL's own image is the right base, not Katalyst's
+
+The obvious question — GL's firmware already carries the modem drivers, so why not modify *their*
+image — turns out to be the right answer, and a better one than what I did first.
+
+Measured from GL's download API (`firmware-api.gl-inet.com/cloud-api/model/info?model=xe3000`):
+
+| | Katalyst build | GL build |
+|---|---|---|
+| Version | 4.7.17 | **4.8.5** (25 Nov 2026) |
+| `CONTROL` BOARD | `glinet_gl-xe3000` | `glinet_gl-xe3000` |
+| DTB compatible | `glinet,xe3000-emmc` | **`glinet,xe3000-emmc`** |
+| Kernel | 5.4.211 | 5.4.211 |
+| `gl_modem`, `qcm.sh`, `pcie_mhi.ko` | present | **present** |
+| uci-defaults entries | 69 | 78 |
+
+Two things follow.
+
+**1. GL's image is the better base.** It is eight minor versions newer, still current, and — this
+is the important part — it carries the *identical* board compatible string. The `-emmc` naming
+that made upstream refuse the image is GL's own, not something Katalyst introduced. So GL's image
+is the upstream of the Katalyst rebrand, and we should be modifying GL's.
+
+**2. The surgery is proven on it, not assumed.** Same loop, same result: unpack 5,040 entries,
+inject `etc/uci-defaults/99-netinv`, repack (62.1 MB → 62.4 MB), and the file lists differ by
+exactly the one entry added. What I validated on Katalyst's 4.7.17 image applies unchanged to
+GL's 4.8.5, and the image we ship should be built from the newer one.
+
+**The security position does not improve.** GL 4.8.5 is still `21.02-SNAPSHOT` with
+`libopenssl 1.1.1q`. Newer on top, same EOL foundation. Buying a newer GL release buys features
+and bug fixes, not a modern base — which is why the build path in §3.1a-3 still matters, and why
+the request in `docs/gl-inet-request.md` asks about the base upgrade explicitly.
+
+**Revised short-term answer:** modify **GL's 4.8.5** image, not the partner build. Keep the
+vendor `.bin` it was made from alongside every image we produce, so recovery is always the exact
+firmware that matched.
+
 ### 3.1b Nothing here is urgent, and that matters
 
 There is currently **no OpenWrt device in inventory** — all seven units are record-typed as
