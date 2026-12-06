@@ -45,8 +45,9 @@ const SETTINGS = {
   ok(!/network\.lan\.ifname|network\.lan\.device=/.test(s), 'the LAN bridge and its ports are not rebuilt');
 
   // The overlay, and a firewall zone that accepts it.
-  ok(/network\.netinv_wg=interface/.test(s), 'the WireGuard interface is created');
-  ok(/firewall\.netinv_mgmt\.network='netinv_wg'/.test(s), 'the firewall zone covers the tunnel');
+  ok(/network\.wg_mgmt=interface/.test(s), 'the WireGuard interface is created');
+  ok(!/network\.netinv_wg=interface/.test(s), 'it does not create a SECOND interface name for the same tunnel');
+  ok(/firewall\.netinv_mgmt\.network='wg_mgmt'/.test(s), 'the firewall zone covers the tunnel');
   ok(/route_allowed_ips='0'/.test(s), 'the tunnel does not install routes that could cut the unit off');
 }
 
