@@ -489,6 +489,66 @@ I actually running".
 One thing not yet proven: we have validated the image is *accepted*, not that the device **boots**
 it. That is the remaining test and it is a flash — which is why it should be deliberate.
 
+### 3.1a-3 The case for building our own — and the wall it hits (2026-12-05)
+
+The security argument is correct and the numbers are bad. Measured on the lab unit:
+
+| Component | Running | Status |
+|---|---|---|
+| OpenWrt | **21.02-SNAPSHOT** | EOL **31 May 2023** (a snapshot, not even a point release) |
+| Kernel | 5.4.211 | 2020-era LTS branch; built Jun 2026 |
+| libopenssl | **1.1.1q** | 1.1.1 went EOL **11 Sep 2023** (last was 1.1.1w) |
+| dropbear | 2024.86 | Reasonably current |
+| Package count | 485 | Including ~40 `gl-sdk4-*` packages |
+
+Two honest readings. The charitable one: GL is *not* abandoning it — the kernel was compiled in
+June 2026 and dropbear is from 2024, so they are cherry-picking fixes. The uncharitable but
+accurate one: **the foundation is an EOL snapshot with an EOL TLS library**, and anyone
+auditing us will say so. Neither is wrong.
+
+**Branding is also a real argument, and I understated it.** A modified vendor image ships GL's
+`gl_home.html`, their UI and their model strings. You *can* swap images and strings inside the
+squashfs, but you would be reskinning somebody else's UI — and GL's UI/API were never open
+source. Doing branding properly means owning the whole stack.
+
+**So why not build? Because the modem is not upstream.** This is the finding that decides it:
+
+```
+network.modem_0001.proto='qcm'
+network.modem_0001.device='/dev/mhi_QMI0'
+/lib/modules/5.4.211/pcie_mhi.ko     (GL-built, GPL v2, vermagic 5.4.211)
+/lib/netifd/proto/qcm.sh             (vendor protocol handler)
+```
+
+Upstream OpenWrt has **neither `pcie_mhi` nor a `qcm` netifd protocol** — I searched the tree.
+The `uqmi`/`qmi` path upstream is for USB modems attached via `cdc-wdm`; this is a PCIe MHI modem
+driven by a vendor kernel module. On a 5G router, the modem *is* the product.
+
+So "build upstream" is not a longer build — it is a **kernel driver porting project**:
+`pcie_mhi` from 5.4 to a current kernel, plus a netifd protocol to bring the bearer up. That is
+weeks of work with real risk, done by us, on hardware we have one of.
+
+**Where that leaves the decision — a staged path, not a binary:**
+
+1. **Now: vendor image surgery.** Proven, 10 seconds, gives the reset guarantee today. Rebrand
+   what we can (hostname, logo, strings) without pretending the code is ours. Accepted risk: EOL
+   base, documented and reviewed.
+2. **Next, if the fleet grows: firmware from GL's `gl-image` SDK.** It is current and it *keeps*
+   the proprietary modem stack — which is the thing we cannot replace. Blocked on getting a
+   config for this board (their public configs cover one model only, and the one that would
+   reproduce shipping firmware is labelled internal). **This is a conversation with GL, not a
+   build.**
+3. **Later, if the modem becomes upstreamable: our own image.** Only worth starting if `pcie_mhi`
+   appears upstream or we decide the cellular stack is ours to maintain. Plain LuCI or our own
+   UI, real branding, real lifecycle.
+
+The ordering is deliberate: (1) delivers the actual requirement today, (2) is the correct
+long-term fix and needs a vendor relationship, (3) is a product decision we have not earned yet.
+
+**What I would ask GL for, concretely:** an `-emmc` XE3000 device config for `gl-image`, and
+confirmation of the terms for shipping a rebranded build. That single email moves us from (1) to
+(2) without any of the kernel work in (3).
+
 ### 3.1b Nothing here is urgent, and that matters
 
 There is currently **no OpenWrt device in inventory** — all seven units are record-typed as
