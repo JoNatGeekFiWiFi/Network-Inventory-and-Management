@@ -124,6 +124,11 @@ const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_pass
     };
     const p2 = blocklistPlan(keep, ['203.0.113.5'], { loader: '/etc/netinv/load-x.sh' });
     ok(!p2.some(o => o.section === BL_RULE && o.op === 'delete') && !p2.some(o => o.section === 'other_drop'), 'an already-correct rule, and a drop for a different set, are left alone');
+    // The order list must not name a section this same plan deletes: uci order rejects an unknown
+    // section with exit 4, which failed the whole stage after every other op had succeeded.
+    const ord1 = p.find(o => o.op === 'order');
+    ok(!ord1 || !ord1.sections.includes('netinv_bl_drop'), 'the ordering step does not reference the section it is deleting');
+    ok(!ord1 || ord1.sections.includes(BL_RULE), 'and does include the rule being created');
   }
   const withAllow = { cfg01: { '.type': 'defaults', '.index': 0 }, cfg02: { '.type': 'zone', '.index': 1 }, cfg03: { '.type': 'rule', name: 'Allow-SSH', '.index': 2 } };
   const ord = blocklistPlan(withAllow, ['203.0.113.5']).find(o => o.op === 'order');
