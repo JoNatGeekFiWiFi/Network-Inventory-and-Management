@@ -83,6 +83,15 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
   ok(s.includes('chmod 644 "$ACL"'), 'installed with readable permissions');
 }
 
+// ---- it switches off the vendor's cloud management ------------------------------------------------
+// gl-cloud is a third-party remote-management path we do not control. A factory reset wipes
+// /etc/config and the vendor default turns it back on, so it is disabled here, in ROM.
+{
+  ok(/uci set gl-cloud\.@cloud\[0\]\.enable='0'/.test(s), 'the bootstrap disables the vendor cloud service');
+  ok(/\/etc\/init\.d\/gl-cloud disable/.test(s), 'and unregisters it from boot');
+  ok(/\[ -x \/etc\/init\.d\/gl-cloud \]/.test(s), 'guarded, so a build without it does not fail the bootstrap');
+}
+
 // A single quote in a value must not break out of the shell string.
 const quoted = bootstrapScript({ baseUrl: "https://a.test/it's", token: 't' });
 ok(quoted.includes("it'\\''s"), 'escapes quotes in values');
