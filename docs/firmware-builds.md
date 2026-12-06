@@ -89,6 +89,28 @@ This firmware family does **not** enforce image signatures, which is why surgery
 
 **Always run `sysupgrade -T` first.** It validates and exits before writing.
 
+## The bootstrap is an installer, not a fetcher
+
+Measured on the lab unit: `/etc/uci-defaults` runs from `init.d/boot`, **before the modem has a
+bearer**. Putting the fetch there meant waiting for a route that did not exist yet; the script
+timed out, exited non-zero, and was never consumed.
+
+So the ROM script now installs a procd service and exits 0. procd starts it after network, which
+is when the fetch can work. The service writes `/etc/netinv/done` on success, so it does nothing on
+later boots.
+
+**Reset survival is unchanged**: the service lives in the overlay and is deleted by a reset, but
+the installer lives in ROM, so it reappears and re-installs the service on the next boot.
+
+**Two things that bit, both caught by running it rather than reading it:**
+
+1. `local n 0` is not a declaration — it parses as `local n` then the command `0`, and busybox
+   sh fails with "bad variable name". Use a plain variable; this shell rejects `local` inside a
+   sourced function anyway.
+2. The installer runs early in boot, but `rcS` may already have enumerated `/etc/rc.d` by then —
+   the service was enabled and correct yet never started. The installer now calls
+   `$SERVICE start` itself.
+
 ## Verified 2026-12-05
 
 Flashed the lab unit (KAT-K500A, `glinet,xe3000-emmc`) from 4.7.17 to our 4.8.5 build:
@@ -98,7 +120,9 @@ Flashed the lab unit (KAT-K500A, `glinet,xe3000-emmc`) from 4.7.17 to our 4.8.5 
 - Keep-config preserved ZeroTier — the unit came back on its management address
 - 5G modem up on a carrier address, default route via `rmnet_mhi0`, internet working
 - LAN `192.168.8.1/24` intact
-- The device dropped ~8 s after launch and returned at ~200 s
+- The device dropped ~8 s after launch and returned in 70–200 s
+- **Self-provisioned unattended at first boot**: bootstrap installed the service, the service
+  fetched 6,047 bytes, applied it, verified it, acked, and wrote its done marker
 
 Not yet proven: that the bootstrap **re-runs after a factory reset**. It is in ROM, which is the
 mechanism, but the reset itself has not been done — a reset wipes the ZeroTier identity and needs
