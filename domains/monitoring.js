@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { driverFor, platformOf, can } from '../lib/drivers/index.js';
 import { sshExec } from '../lib/sshexec.js';
 import { ensureOpenWrtCompliance } from '../lib/openwrt-gps.js';
+import { extractLanAddress, normaliseDns, maskToBits, isPrivateV4 } from '../lib/defaultconfig/fleet.js';
 import {
   parseRosResource, parseOwResource, restarted, diffSessions, parseOuiCsv, vendorOf,
   mbps, parseRosFetch, parseOwFetch, toCsv
@@ -421,6 +422,11 @@ export default function registerMonitoring(app, ctx) {
   async function everyFiveMinutes(d) {
     if (!['routeros', 'openwrt'].includes(platformOf(d))) return;
     try { await sampleResources(d); } catch {}
+    // What this router actually uses on its LAN side, so a generated default config can put it back
+    // there after a reset (lib/defaultconfig/fleet.js). Cheap — two reads already on the same
+    // connection — and it runs on this five-minute pass rather than only when a human presses
+    // Poll, so the fleet fills itself in.
+    try { await captureLan(d); } catch {}
     if (platformOf(d) === 'openwrt') {
       try {
         await ensureOpenWrtCompliance(async (argv) => {
@@ -431,6 +437,56 @@ export default function registerMonitoring(app, ctx) {
     }
     if (can(d, 'wifiClients') && d.wifi_json) { try { await sampleWifi(d); } catch {} }
   }
+  /**
+   * Record what a router actually uses on its LAN side.
+   *
+   * Two reads, both on a connection we already have. Failure is silent: this is a convenience for
+   * the default-config generator, and a router that will not answer a DNS question still has a
+   * perfectly good resource graph to keep drawing.
+   */
+  async function captureLan(d) {
+    const st = platformOf(d);
+    let lanAddress = null, dnsServers = null;
+
+    if (st === 'routeros') {
+      const ros = (path) => async () => {
+        const r = await restReq(d.mgmt_address, path, { headers: rosHeaders(d), timeoutMs: 7000 });
+        if (r.status >= 400) throw new Error('HTTP ' + r.status);
+        return r.body ? JSON.parse(r.body) : null;
+      };
+      let addrs = null, dns = null;
+      try { addrs = await ros('/rest/ip/address')(); } catch {}
+      try { dns = await ros('/rest/ip/dns')(); } catch {}
+      const bridges = (Array.isArray(addrs) ? addrs : [])
+        .map(a => String(a && a.interface || '')).filter(n => /^bridge/i.test(n));
+      lanAddress = extractLanAddress(Array.isArray(addrs) ? addrs : [], { mgmtAddress: d.mgmt_address, lanIfaces: bridges });
+      const j = Array.isArray(dns) ? dns[0] : dns;
+      dnsServers = normaliseDns(j && j.servers);
+    } else if (st === 'openwrt') {
+      const run = (argv) => sshExec({ host: d.mgmt_address, username: d.admin_username || 'root', password: d.admin_password, timeoutMs: 6000, argv });
+      try {
+        const ip = await run(['uci', 'get', 'network.lan.ipaddr']);
+        const nm = await run(['uci', 'get', 'network.lan.netmask']);
+        if (ip && ip.ok && String(ip.stdout || '').trim()) {
+          const addr = String(ip.stdout).trim();
+          const bits = maskToBits(nm && nm.ok ? String(nm.stdout).trim() : '255.255.255.0');
+          if (bits && isPrivateV4(addr)) lanAddress = `${addr}/${bits}`;
+        }
+      } catch {}
+      try {
+        const dn = await run(['uci', 'get', 'network.lan.dns']);
+        if (dn && dn.ok) dnsServers = normaliseDns(dn.stdout);
+      } catch {}
+    }
+
+    if (!lanAddress && !dnsServers) return;
+    const sets = [], vals = [];
+    if (lanAddress) { sets.push('lan_address=?'); vals.push(lanAddress); }
+    if (dnsServers) { sets.push('dns_servers=?'); vals.push(dnsServers); }
+    vals.push(d.id);
+    db.prepare(`UPDATE devices SET ${sets.join(', ')} WHERE id=?`).run(...vals);
+  }
+
   async function hourly() {
     const ids = db.prepare('SELECT DISTINCT device_id FROM device_templates').all().map(r => r.device_id);
     for (const id of ids) { const d = device(id); if (d && d.mgmt_address && !d.archived_at) { try { await checkDevice(d); } catch {} } }
@@ -441,5 +497,5 @@ export default function registerMonitoring(app, ctx) {
     db.prepare('UPDATE wifi_sessions SET ended_at=last_seen WHERE ended_at IS NULL AND last_seen<?').run(new Date(Date.now() - 86400000).toISOString());
   }
 
-  ctx.monitoring = { everyFiveMinutes, hourly, sampleResources, sampleWifi, checkDevice, applyDevice, oui };
+  ctx.monitoring = { everyFiveMinutes, hourly, sampleResources, sampleWifi, checkDevice, applyDevice, oui, captureLan };
 }
