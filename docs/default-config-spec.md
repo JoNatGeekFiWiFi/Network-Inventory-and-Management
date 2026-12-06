@@ -355,14 +355,68 @@ would be refused by the device's own check before a byte was written — which i
 outcome, not a disaster, but it means **an upstream image is not flashable on this unit as it
 stands**.
 
-Three ways forward, in order of preference:
-1. **Contribute/backport an `-emmc` device definition** (a second DTS alias on the same
-   hardware, as upstream already does for other boards that ship in emmc and nand variants).
-   Correct, and reusable.
-2. **Confirm whether the plain XE3000 image is safe on this board** before ever using
-   `--force`. The eMMC vs NAND difference is a storage-layout difference, and flashing the
-   wrong layout is how a unit becomes a U-Boot recovery job.
-3. Keep the vendor image and give up reset-survival on this model — the documented fallback.
+### 3.1a-1 The vendor firmware, taken apart (2026-12-05)
+
+We have the Katalyst `.bin` (4.7.17, 62 MB). It is not opaque — it is a plain OpenWrt
+`sysupgrade` tar, and everything worth knowing is readable without running it.
+
+```
+sysupgrade-glinet_gl-xe3000/CONTROL   BOARD=glinet_gl-xe3000
+sysupgrade-glinet_gl-xe3000/kernel    FIT image (DTB + ARM64 kernel)
+sysupgrade-glinet_gl-xe3000/root      SquashFS 4.0, xz
+```
+
+The kernel FIT embeds a second device tree, and that is where the answer is:
+
+| | Vendor 4.7.17 | Upstream OpenWrt main |
+|---|---|---|
+| `compatible` | **`glinet,xe3000-emmc`**, mediatek,mt7981 | `glinet,gl-xe3000` |
+| `model` | GL.iNet GL-XE3000 | GL.iNet GL-XE3000 |
+| Storage | **eMMC** (`preloader := mt7981-bl2 emmc-ddr4`) | **eMMC** (`mt7981-bl2 emmc-ddr4`) |
+| Rootfs | `root=PARTLABEL=rootfs rootwait` | `root=PARTLABEL=rootfs rootwait` |
+| Console | ttyS0 115200 | ttyS0 115200 |
+
+**The hardware is the same build class.** Upstream's XE3000 target is already an eMMC
+(preloader `emmc-ddr4`, eMMC block partitions in the DTSI) — not a NAND device we would be
+porting to. Rootfs selection is by partition label on both sides, so the storage layout agrees.
+
+**The entire difference is the compatible string.** The vendor calls this board
+`glinet,xe3000-emmc`; upstream calls the same board `glinet,gl-xe3000`. That is why
+`sysupgrade` refuses an upstream image: it compares `/tmp/sysinfo/board_name` against the image's
+`SUPPORTED_DEVICES` literally, and `glinet,xe3000-emmc` is not in the list.
+
+So "make our own image" is smaller than it looked: **add the alias**, do not fork the board.
+
+```
+define Device/glinet_gl-xe3000
+  ...
+  SUPPORTED_DEVICES := glinet,gl-xe3000 glinet,xe3000-emmc
+```
+
+Two things to be honest about before that is trusted:
+
+1. **The vendor DTB carries a `gl-hw-info` block upstream does not** — `device_mac`,
+   `device_sn`, `device_sn_bak`, `country_code`, `device_cert`, read from `/dev/mmcblk0p3` at
+   fixed offsets, plus `cfg-partition = /dev/mmcblk0p5`. That is where the board serial and
+   factory MAC live on these units, and it is how the vendor's own dmesg/board name is derived.
+   Losing it is not fatal (upstream reads MACs from the `factory` partition instead) but it means
+   **serial-based provisioning would stop identifying this unit**, which is the mechanism the
+   whole default-config design depends on. That has to be checked on hardware before an upstream
+   image is used in the field: `cat /tmp/sysinfo/board_name` and
+   `/system routerboard get serial-number`-equivalent after flashing.
+2. **The U-Boot recovery question is still open.** Our image would not be vendor-signed, and I
+   have not confirmed that GL's U-Boot web recovery accepts an unsigned upstream image. If it
+   does not, a bad build on a field unit is a return-to-vendor job. This is the one risk that
+   argues for proving the whole path on the lab unit, with the vendor `.bin` on hand to flash
+   back through the same recovery page.
+
+Preference order, updated:
+0. **Carry the `SUPPORTED_DEVICES` alias** and, if feasible, a small `gl-hw-info` shim so the
+   serial survives. Cheapest correct option; a patch of a few lines, not a fork.
+1. ~~Contribute an `-emmc` device definition~~ — now known to be the same thing as (0): the
+   board is not a separate variant, only mis-named.
+2. Confirm the plain image on hardware before ever using `--force`.
+3. Keep the vendor image and give up reset-survival on this model.
 
 Nothing here blocks the MikroTik work, and no OpenWrt unit is in the field yet.
 
