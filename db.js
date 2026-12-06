@@ -39,6 +39,10 @@ export function migrate() {
   const has = (t, c) => db.prepare(`PRAGMA table_info(${t})`).all().some(col => col.name === c);
   const ensure = (t, c, def) => { if (!has(t, c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${def}`); };
   ensure('devices', 'carrier_observation', 'TEXT');
+  // What the router last reported for its LAN side. Learned from the device rather than assumed,
+  // so a unit that comes back from a reset returns to its own subnet. See lib/defaultconfig/fleet.js.
+  ensure('devices', 'lan_address', 'TEXT');
+  ensure('devices', 'dns_servers', 'TEXT');
   ensure('accounts', 'sub_account', 'TEXT');
   ensure('accounts', 'pin', 'TEXT');
   ensure('accounts', 'email', 'TEXT');

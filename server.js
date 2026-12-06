@@ -6,6 +6,7 @@ import { DEMO } from './lib/demoguard.js';
 import express from 'express';
 import { pollGps, ensureOpenWrtCompliance } from './lib/openwrt-gps.js';
 import { observedBilling } from './lib/carrier-observation.js';
+import { extractLanAddress, normaliseDns, isPrivateV4, maskToBits, fleetDefaults } from './lib/defaultconfig/fleet.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname, sep } from 'node:path';
 import { readFileSync, writeFileSync, createReadStream, existsSync, statSync, unlinkSync, copyFileSync } from 'node:fs';
@@ -538,6 +539,16 @@ async function sendMail({ to, subject, text, html, replyTo, headers, attachments
 }
 const mailSafe = (opts) => { sendMail(opts).catch(e => console.warn('email send failed:', e.message)); };
 
+/**
+ * What the live fleet reports for its LAN side. Used to suggest (never impose) the LAN defaults
+ * for a newly generated config. Archived devices are excluded, like everywhere else.
+ */
+function fleetLanDefaults() {
+  const rows = db.prepare(`SELECT lan_address, dns_servers FROM devices
+    WHERE archived_at IS NULL AND (lan_address IS NOT NULL OR dns_servers IS NOT NULL)`).all();
+  return fleetDefaults(rows);
+}
+
 
 app.get('/api/settings', requireNoc, (req, res) => {
   res.json({
@@ -552,6 +563,12 @@ app.get('/api/settings', requireNoc, (req, res) => {
     gnss_enable_on_boot: getSetting('gnss_enable_on_boot') !== '0',
     mgmt_overlay_cidr: getSetting('mgmt_overlay_cidr') || '',
     public_base_url: getSetting('public_base_url') || '',
+    prov_lan_address: getSetting('prov_lan_address') || '',
+    prov_dns_servers: getSetting('prov_dns_servers') || '',
+    // What the fleet actually reports, so the Settings page can show where the blank comes from
+    // and offer it as a one-click fill. Computed, never stored.
+    prov_lan_suggested: (() => { try { return fleetLanDefaults().lanAddress; } catch { return null; } })(),
+    prov_dns_suggested: (() => { try { return fleetLanDefaults().dnsServers; } catch { return null; } })(),
     allow_auto_enroll: getSetting('allow_auto_enroll') === '1',
     prov_wifi_ssid: getSetting('prov_wifi_ssid') || '',
     smtp_host: getSetting('smtp_host') || '',
@@ -616,7 +633,7 @@ app.put('/api/settings', requireNoc, (req, res) => {
     setSetting('time_zone', tz);
     setBusinessTimeZone(tz);
   }
-  for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
+  for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at', 'prov_lan_address', 'prov_dns_servers']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
   if (b.backup_enable_ssh !== undefined) setSetting('backup_enable_ssh', b.backup_enable_ssh ? '1' : '0');
   if (b.gnss_enable_on_boot !== undefined) setSetting('gnss_enable_on_boot', b.gnss_enable_on_boot ? '1' : '0');
   for (const k of ['invoice_terms', 'recurring_invoice_terms']) if (b[k] !== undefined) setSetting(k, String(b[k])); // multi-line, don't trim internal formatting
@@ -735,6 +752,28 @@ async function pollViaDriver(d, key) {
   // Same derivation as RouterOS: the first address that is routable on the internet is the device's
   // public IP, and it is what the site record shows.
   const publicIp = ifaces.flatMap(i => i.ips || []).find(isPublicV4) || null;
+  // The LAN side, for the same reason as RouterOS: a generated default config should put this
+  // device back on the subnet it actually uses. UCI keeps the LAN as an address/prefix on the
+  // lan interface, so it is taken from there rather than from whichever address looks private.
+  let lanAddress = null, dnsServers = null;
+  try {
+    const lanAddr = ifaces.flatMap(i => (i.ips || []).map(ip => ({ address: ip, interface: i.name })));
+    lanAddress = extractLanAddress(lanAddr, { mgmtAddress: d.mgmt_address, lanIfaces: ['br-lan'] });
+  } catch {}
+  try {
+    const r = await driver.run(['uci', 'get', 'network.lan.ipaddr'], { timeoutMs: 6000 }).catch(() => null);
+    const nm = await driver.run(['uci', 'get', 'network.lan.netmask'], { timeoutMs: 6000 }).catch(() => null);
+    if (r && r.ok && r.data) {
+      const ip = String(r.data).trim();
+      const mask = nm && nm.ok && String(nm.data).trim() ? String(nm.data).trim() : '255.255.255.0';
+      const bits = maskToBits(mask);
+      if (bits && isPrivateV4(ip)) lanAddress = `${ip}/${bits}`;
+    }
+  } catch {}
+  try {
+    const r = await driver.run(['uci', 'get', 'network.lan.dns'], { timeoutMs: 6000 }).catch(() => null);
+    if (r && r.ok) dnsServers = normaliseDns(r.data);
+  } catch {}
   const firstMac = (ifaces.find(i => i.mac) || {}).mac || null;
   const polled = new Date().toISOString();
 
@@ -768,6 +807,8 @@ async function pollViaDriver(d, key) {
   if (out.osVersion) { sets.push('ros_version=?'); vals.push(out.osVersion); }
   if (out.firmware && out.firmware.current) { sets.push('fw_version=?'); vals.push(out.firmware.current); }
   if (out.firmware && out.firmware.upgrade) { sets.push('fw_upgrade=?'); vals.push(out.firmware.upgrade); }
+  if (lanAddress) { sets.push('lan_address=?'); vals.push(lanAddress); }
+  if (dnsServers) { sets.push('dns_servers=?'); vals.push(dnsServers); }
   vals.push(d.id);
   db.prepare(`UPDATE devices SET ${sets.join(', ')} WHERE id=?`).run(...vals);
 
@@ -903,6 +944,19 @@ async function pollRouterOS(d) {
       ips: ipByIf[i.name] || [], speed: rateByName[i.name] || ''
     }));
     const publicIp = addresses.map(a => (a.address || '').split('/')[0]).find(isPublicV4) || null;
+    // What the LAN actually is on this device, so a generated default config can put it back
+    // there after a reset. Best-effort: a router that will not answer DNS questions still polls.
+    let lanAddress = null, dnsServers = null;
+    try {
+      lanAddress = extractLanAddress(addresses, { mgmtAddress: d.mgmt_address, lanIfaces: ifaces.filter(i => /^bridge/i.test(i.name)).map(i => i.name) });
+    } catch {}
+    try {
+      const rd = await restReq(d.mgmt_address, '/rest/ip/dns', { headers: H, timeoutMs: 7000 });
+      if (rd.status < 400) {
+        const o = JSON.parse(rd.body); const j = Array.isArray(o) ? o[0] : o;
+        dnsServers = normaliseDns(j && (j.servers || ''));
+      }
+    } catch {}
     // Port-1 MAC (ether1, else first ethernet/interface with a MAC) + serial from routerboard
     const firstEth = ifaces.find(i => i.name === 'ether1') || ifaces.find(i => i.type === 'ether' && i.mac) || ifaces.find(i => i.mac);
     const macVal = firstEth ? firstEth.mac : null;
@@ -928,6 +982,8 @@ async function pollRouterOS(d) {
     if (rosVer) { sets.push('ros_version=?'); vals.push(rosVer); }
     if (fwCur) { sets.push('fw_version=?'); vals.push(fwCur); }
     if (fwUpg) { sets.push('fw_upgrade=?'); vals.push(fwUpg); }
+    if (lanAddress) { sets.push('lan_address=?'); vals.push(lanAddress); }
+    if (dnsServers) { sets.push('dns_servers=?'); vals.push(dnsServers); }
     vals.push(d.id);
     db.prepare(`UPDATE devices SET ${sets.join(', ')} WHERE id=?`).run(...vals);
     let setPublic = null, setMgmt = null, target = null;

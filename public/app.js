@@ -3135,6 +3135,13 @@ async function renderSettings() {
       <label class="row" style="cursor:pointer;padding:6px 0"><input type="checkbox" id="autoEnroll" ${s.allow_auto_enroll ? 'checked' : ''} style="width:auto"/>
         <div style="flex:1"><div>Allow auto-enroll</div><div class="small sec-muted">Newly netinstalled routers that phone home (valid token) get added to inventory automatically.</div></div></label>
       <div class="grid2">${field('Bench WiFi SSID', 'prov_wifi_ssid', s.prov_wifi_ssid, { ph: 'optional, for generic config' })}${field('Bench WiFi password', 'prov_wifi_password', '', { mono: true, ph: s.has_prov_wifi_password ? 'unchanged' : 'optional' })}</div>
+      <h3 style="margin:18px 0 8px;font-size:14px"><i class="ti ti-network"></i> LAN side of a default config</h3>
+      <div class="help">Leave blank to use what the fleet reports. A device being configured keeps its own subnet if we already know it, so a reset unit always comes back where it was.</div>
+      <div class="grid2">${field('LAN address', 'prov_lan_address', s.prov_lan_address, { mono: true, ph: (s.prov_lan_suggested && s.prov_lan_suggested.value) ? s.prov_lan_suggested.value + ' (from fleet)' : '192.168.88.1/24' })}${field('DNS servers', 'prov_dns_servers', s.prov_dns_servers, { mono: true, ph: (s.prov_dns_suggested && s.prov_dns_suggested.value) ? s.prov_dns_suggested.value + ' (from fleet)' : '1.1.1.1,8.8.8.8' })}</div>
+      ${(s.prov_lan_suggested && s.prov_lan_suggested.count) || (s.prov_dns_suggested && s.prov_dns_suggested.count) ? `<div class="help">
+        Fleet reports: <span class="mono">${esc((s.prov_lan_suggested && s.prov_lan_suggested.value) || '—')}</span> on ${s.prov_lan_suggested ? s.prov_lan_suggested.count : 0} of ${s.prov_lan_suggested ? s.prov_lan_suggested.total : 0} router(s),
+        DNS <span class="mono">${esc((s.prov_dns_suggested && s.prov_dns_suggested.value) || '—')}</span> on ${s.prov_dns_suggested ? s.prov_dns_suggested.count : 0}.
+        <button class="btn" style="margin-left:8px" onclick="fillLanFromFleet()"><i class="ti ti-wand"></i> Use fleet values</button></div>` : `<div class="help">No router has reported a LAN address yet — the documented defaults apply until one does.</div>`}
       ${field('Generic admin password', 'prov_admin_password', '', { mono: true, ph: s.has_prov_admin_password ? 'unchanged' : 'admin password for fresh units' })}
       <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap"><button class="btn primary" onclick="saveProv()"><i class="ti ti-check"></i> Save</button>
       <button class="btn" onclick="regenProv()" title="Replace the provisioning token — configs already on routers keep the old token and will stop phoning home until re-loaded"><i class="ti ti-refresh"></i> Regenerate token</button></div>
@@ -3450,6 +3457,21 @@ async function saveProv() {
   if (!d.prov_wifi_password) delete d.prov_wifi_password;
   if (!d.prov_admin_password) delete d.prov_admin_password;
   try { await api('/settings', { method: 'PUT', body: JSON.stringify(d) }); toast('Saved'); renderSettings(); } catch (e) { toast(e.message); }
+}
+// Fill the LAN fields from what the fleet reports. Explicitly a button rather than automatic: a
+// silent overwrite would undo a deliberate change the moment a poll disagreed with it.
+async function fillLanFromFleet() {
+  try {
+    const s = await api('/settings');
+    const lan = s.prov_lan_suggested && s.prov_lan_suggested.value;
+    const dns = s.prov_dns_suggested && s.prov_dns_suggested.value;
+    if (!lan && !dns) return toast('No router has reported a LAN address yet');
+    const body = {};
+    if (lan) body.prov_lan_address = lan;
+    if (dns) body.prov_dns_servers = dns;
+    await api('/settings', { method: 'PUT', body: JSON.stringify(body) });
+    toast('Filled from the fleet'); renderSettings();
+  } catch (e) { toast(e.message); }
 }
 async function saveMail() {
   const d = collect('#mail');

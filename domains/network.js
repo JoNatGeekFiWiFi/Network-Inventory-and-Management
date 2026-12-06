@@ -12,6 +12,7 @@ import { r2 } from "../lib/core.js";
 import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
 import { sshExec } from "../lib/sshexec.js";
 import { buildRouterOS, settingsFrom } from "../lib/defaultconfig/index.js";
+import { fleetDefaults } from "../lib/defaultconfig/fleet.js";
 
 export default function registerNetwork(app, ctx) {
   const { db, N, audit, requireNoc, isPriv, role, getSetting, setSetting,
@@ -627,12 +628,16 @@ export default function registerNetwork(app, ctx) {
 
   const genSettings = () => settingsFrom((k) => getSetting(k));
 
+  /** What the live fleet reports for its LAN side — a suggestion, never an imposition. */
+  const fleetLan = () => fleetDefaults(db.prepare(`SELECT lan_address, dns_servers FROM devices
+    WHERE archived_at IS NULL AND (lan_address IS NOT NULL OR dns_servers IS NOT NULL)`).all());
+
   // Stage 1 preview: the .rsc installed as custom-script via netinstall script-file.
   app.get('/api/devices/:id/default-config', requireNoc, (req, res) => {
     const d = deviceWithModel('d.id=?', req.params.id);
     if (!d) return res.status(404).json({ error: 'not found' });
     if (platformOf(d) !== 'routeros') return res.status(400).json({ error: 'Default-config generation is RouterOS-only today' });
-    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { comment: 'preview' });
+    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { comment: 'preview', fleet: fleetLan() });
     audit(req, 'config_read', 'device#' + d.id, 'default-config preview');
     // The download is the bootstrap (that is what gets installed); the checks cover both artifacts.
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -653,7 +658,7 @@ export default function registerNetwork(app, ctx) {
     if (!d) return res.status(404).json({ error: 'not found' });
     if (platformOf(d) !== 'routeros') return res.status(400).json({ error: 'Preview is RouterOS-only today' });
     const s = genSettings();
-    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, s, {});
+    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, s, { fleet: fleetLan() });
     audit(req, 'config_read', 'device#' + d.id, 'default-config preview (json)');
     res.json({
       device: { id: d.id, name: d.name, serial: d.serial || null, model: d.model_name || null },
@@ -674,7 +679,7 @@ export default function registerNetwork(app, ctx) {
       try { audit({ user: { email: 'router:' + serial } }, 'provision_miss', 'serial#' + serial, 'no active device'); } catch {}
       return res.status(404).type('text/plain').send('# unknown device');
     }
-    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), {});
+    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { fleet: fleetLan() });
     if (!r.ok) {
       // Serving a configuration that failed its own checks is how a router comes back broken.
       try { audit({ user: { email: 'router:' + serial } }, 'provision_refused', 'device#' + d.id,
