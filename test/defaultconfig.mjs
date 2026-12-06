@@ -62,6 +62,17 @@ const SETTINGS = {
   ok(withBridge.bridge === 'bridge-lan', 'an existing bridge is reused');
   ok(!withBridge.lan.includes('bridge-lan'), 'the bridge is not added to itself as a port');
 
+  // OpenWrt names its LAN bridge `br-lan`, which does NOT start with "bridge". Matching only on
+  // that prefix listed the bridge as a physical port and lost the reuse.
+  const owrt = portPlan({
+    iface_roles_json: JSON.stringify({ rmnet_mhi0: 'WAN1', 'br-lan': 'LAN', eth0: 'LAN' }),
+    interfaces_json: JSON.stringify(['rmnet_mhi0', 'br-lan', 'eth0', 'ra0'])
+  });
+  ok(owrt.bridge === 'br-lan', 'OpenWrt\'s br-lan is recognised as the bridge');
+  ok(!owrt.lan.includes('br-lan'), 'and is not listed as one of its own ports');
+  ok(owrt.wan.join() === 'rmnet_mhi0', 'the cellular modem interface is the WAN');
+  ok(!owrt.lan.includes('ra0'), 'a wifi interface is not treated as a LAN port');
+
   // MGMT is deliberately excluded: a management port must not be bridged into the customer LAN.
   const mgmt = portPlan({
     iface_roles_json: JSON.stringify({ ether1: 'WAN1', ether2: 'LAN', ether5: 'MGMT' }),

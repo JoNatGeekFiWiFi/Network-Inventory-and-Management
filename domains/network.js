@@ -11,7 +11,7 @@ import net from "node:net";
 import { r2 } from "../lib/core.js";
 import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
 import { sshExec } from "../lib/sshexec.js";
-import { buildRouterOS, settingsFrom } from "../lib/defaultconfig/index.js";
+import { buildForDevice, settingsFrom } from "../lib/defaultconfig/index.js";
 import { fleetDefaults } from "../lib/defaultconfig/fleet.js";
 
 export default function registerNetwork(app, ctx) {
@@ -632,36 +632,41 @@ export default function registerNetwork(app, ctx) {
   const fleetLan = () => fleetDefaults(db.prepare(`SELECT lan_address, dns_servers FROM devices
     WHERE archived_at IS NULL AND (lan_address IS NOT NULL OR dns_servers IS NOT NULL)`).all());
 
-  // Stage 1 preview: the .rsc installed as custom-script via netinstall script-file.
+  // Stage 1 preview: the artifact that gets installed on the bench. RouterOS installs a bootstrap
+  //   through netinstall; OpenWrt has no bootstrap here because it is baked into the firmware image.
   app.get('/api/devices/:id/default-config', requireNoc, (req, res) => {
     const d = deviceWithModel('d.id=?', req.params.id);
     if (!d) return res.status(404).json({ error: 'not found' });
-    if (platformOf(d) !== 'routeros') return res.status(400).json({ error: 'Default-config generation is RouterOS-only today' });
-    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { comment: 'preview', fleet: fleetLan() });
+    const r = buildForDevice(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { comment: 'preview', fleet: fleetLan() });
     audit(req, 'config_read', 'device#' + d.id, 'default-config preview');
-    // The download is the bootstrap (that is what gets installed); the checks cover both artifacts.
+    // The download is what gets installed; the checks cover every artifact produced.
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('X-NetInv-Checks', r.ok ? 'ok' : 'failed');
     if (!r.ok) {
-      res.setHeader('X-NetInv-Checks', 'failed');
+      const errs = [...(r.bootstrap ? r.bootstrap.errors : []), ...r.configuration.errors];
       return res.status(409).send('# REFUSED — the generated configuration failed its own safety checks\n# ' +
-        [...r.bootstrap.errors, ...r.configuration.errors].join('\n# ') + '\n\n' + r.bootstrap.text);
+        errs.join('\n# ') + '\n\n' + (r.bootstrap ? r.bootstrap.text : r.configuration.text));
     }
-    res.setHeader('X-NetInv-Checks', 'ok');
+    if (platformOf(d) === 'openwrt') {
+      // There is no fetchable bootstrap on OpenWrt — it lives in the image. Send the stage-2 script,
+      // because that is the thing an operator can actually inspect and push.
+      res.setHeader('Content-Disposition', `attachment; filename="${(d.name || 'router').replace(/[^a-z0-9_-]+/gi, '_')}-stage2.sh"`);
+      return res.send(r.configuration.text);
+    }
     res.setHeader('Content-Disposition', `attachment; filename="${(d.name || 'router').replace(/[^a-z0-9_-]+/gi, '_')}-default.rsc"`);
     res.send(r.bootstrap.text);
   });
 
-  // Full preview as JSON: both artifacts, the checks, the port plan and the overlay decision.
+  // Full preview as JSON: every artifact, the checks, the port plan and the overlay decision.
   // This is what a human reviews before a router is taken to a bench.
   app.get('/api/devices/:id/default-config/preview', requireNoc, (req, res) => {
     const d = deviceWithModel('d.id=?', req.params.id);
     if (!d) return res.status(404).json({ error: 'not found' });
-    if (platformOf(d) !== 'routeros') return res.status(400).json({ error: 'Preview is RouterOS-only today' });
     const s = genSettings();
-    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, s, { fleet: fleetLan() });
+    const r = buildForDevice(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, s, { fleet: fleetLan() });
     audit(req, 'config_read', 'device#' + d.id, 'default-config preview (json)');
     res.json({
-      device: { id: d.id, name: d.name, serial: d.serial || null, model: d.model_name || null },
+      device: { id: d.id, name: d.name, serial: d.serial || null, model: d.model_name || null, platform: platformOf(d) },
       settings_ready: { public_base_url: !!s.publicBaseUrl, provision_token: !!s.provisionToken, wg_endpoint: !!s.wgEndpoint },
       ...r
     });
@@ -680,19 +685,13 @@ export default function registerNetwork(app, ctx) {
       return res.status(404).type('text/plain').send('# unknown device');
     }
     // A RouterOS script sent to an OpenWrt device is worse than nothing: it would be sourced by
-    // busybox shell and fail line by line, possibly while the unit is mid-reset. Refuse explicitly
-    // until an OpenWrt generator exists, rather than serving the wrong dialect.
-    if (platformOf(d) !== 'routeros') {
-      try { audit({ user: { email: 'router:' + serial } }, 'provision_refused', 'device#' + d.id,
-        'no ' + platformOf(d) + ' generator yet'); } catch {}
-      return res.status(501).type('text/plain').send(
-        '# no configuration generator for ' + platformOf(d) + ' yet — refusing rather than serving a RouterOS script');
-    }
-    const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { fleet: fleetLan() });
+    // busybox shell and fail line by line, possibly while the unit is mid-reset. Each platform now
+    // has its own generator, so dispatch rather than refuse.
+    const r = buildForDevice(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { fleet: fleetLan() });
     if (!r.ok) {
       // Serving a configuration that failed its own checks is how a router comes back broken.
       try { audit({ user: { email: 'router:' + serial } }, 'provision_refused', 'device#' + d.id,
-        [...r.bootstrap.errors, ...r.configuration.errors].join('; ').slice(0, 300)); } catch {}
+        [...(r.bootstrap ? r.bootstrap.errors : []), ...r.configuration.errors].join('; ').slice(0, 300)); } catch {}
       return res.status(409).type('text/plain').send('# refused: configuration failed checks');
     }
     try { audit({ user: { email: 'router:' + serial } }, 'provision_config', 'device#' + d.id, 'served generated stage 2'); } catch {}
