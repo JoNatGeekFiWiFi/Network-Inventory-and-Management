@@ -300,12 +300,20 @@ export default function registerWireguard(app, ctx) {
     if (!keep) addr = nextFreeAddress(subnet, reserved);
     if (!addr) return res.status(409).json({ error: `No free address left in ${subnet}` });
 
-    db.prepare('UPDATE devices SET wg_public_key=?, wg_private_key=?, mgmt_overlay=?, mgmt_address=? WHERE id=?')
-      .run(pub, priv, 'WireGuard', addr, d.id);
+    db.prepare('UPDATE devices SET wg_public_key=?, wg_private_key=?, mgmt_overlay=?, mgmt_address=?, prev_mgmt_address=? WHERE id=?')
+      .run(pub, priv, 'WireGuard', addr, d.mgmt_overlay === 'WireGuard' ? d.prev_mgmt_address : (d.mgmt_address || d.prev_mgmt_address), d.id);
     audit(req, 'edit', 'device#' + d.id, `WireGuard ${addr}`);
 
     const sync = await hub().sync(desiredPeers());
-    res.json({ address: addr, public_key: pub, reused_address: !!keep, hub: sync });
+    // The address just changed to one that does not work yet — the tunnel has not been pushed. Say
+    // so, rather than reporting success while the device has become unreachable from here.
+    const needsPush = d.mgmt_overlay !== 'WireGuard' || !keep;
+    res.json({
+      address: addr, public_key: pub, reused_address: !!keep, hub: sync,
+      next_step: needsPush
+        ? 'Push the tunnel next (POST /api/wireguard/devices/:id/push with "via" set to the address it is reachable on now), otherwise nothing can reach it at ' + addr
+        : null
+    });
   });
 
   /** Take a device off WireGuard and off the hub, in that order. */
@@ -369,7 +377,7 @@ export default function registerWireguard(app, ctx) {
 
     // Reached over whatever address currently works — usually the existing ZeroTier address, since
     // this is normally run while migrating a device that is already on ZeroTier.
-    const reachAt = req.body && req.body.via ? String(req.body.via) : (d.current_mgmt_ip || d.mgmt_address);
+    const reachAt = req.body && req.body.via ? String(req.body.via) : (d.prev_mgmt_address || d.mgmt_address);
 
     // OpenWrt: the same tunnel as UCI (interface + hub peer + a management zone), applied with
     // rollback, then the hub end.

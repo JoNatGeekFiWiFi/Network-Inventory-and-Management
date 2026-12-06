@@ -71,6 +71,11 @@ export function migrate() {
   // rather than rediscovered because a device that only answers over SSH would otherwise sit
   // through an HTTP timeout on every poll — once a minute, for as long as it is deployed.
   ensure('devices', 'mgmt_transport', "TEXT DEFAULT 'auto'");
+  // The address a device was reachable on before its management overlay changed. Provisioning
+  // WireGuard on a device that is currently on ZeroTier moves mgmt_address to the tunnel address
+  // immediately — before the tunnel exists — so without this the old path is lost and the
+  // platform can no longer reach the unit to finish the job.
+  ensure('devices', 'prev_mgmt_address', 'TEXT');
   // WireGuard peers that are NOT inventory hardware: a technician's laptop, a phone, an office
   // machine that needs to reach the management overlay. Kept in its own table rather than as fake
   // device rows, because a laptop has no site, no model and no customer, and every report that
