@@ -64,13 +64,21 @@ membership is *authorised at ZeroTier Central* against that generated node ID. L
 and the router comes back as a **stranger** that has to be approved by a human in a web console
 before anything can reach it. That is the exact failure mode this whole project exists to
 remove.
-2. **`/var` is RAM on OpenWrt, so a ZeroTier node ID is not even stable across a reboot.**
-   Verified: `base-files` ships `/var` as a symlink to `tmp`, and the OpenWrt zerotier service
-defaults its `CONFIG_PATH` to `/var/lib/zerotier-one` — which is in RAM. ZeroTier's own init
-   script has a `config_path` option for persisting the identity *precisely because of this*. So
-   the out-of-the-box behaviour on our OpenWrt units is a new node ID after every power cycle,
-   and therefore a manual re-authorisation at Central each time. That is not a default we can
-   ship.
+2. **`/var` is RAM on OpenWrt — measured on our own lab unit — so a ZeroTier node ID *can* be
+   lost on a reboot, and is lost on a reset.** Verified twice: `base-files` ships `/var` as a
+   symlink to `tmp`, and the KAT-K500A's `/var` really is `-> tmp`. The OpenWrt zerotier service
+   defaults its `CONFIG_PATH` to `/var/lib/zerotier-one`, which is in RAM, and it has a
+   `config_path` option for persisting the identity *precisely because of this*.
+
+   **Correction, measured 2026-12-05:** on that unit the identity is *not* lost on reboot, because
+   the vendor persists the node secret in UCI (`zerotier.gl.secret`) and `zerotier-one` writes
+   `identity.secret` on first run. The node kept `054bf129cf` across a reboot. My earlier wording
+   — "a new node ID after every power cycle" — was too strong for vendor firmware.
+
+   What survives is still not good enough: the secret lives in `/etc/config/zerotier`, in the
+   **overlay**, which a factory reset deletes. So a reset still costs the ZeroTier identity and
+   needs manual re-authorisation at Central — which is the case this project exists to remove.
+   The argument for WireGuard stands; the reason narrows from *any reboot* to *any reset*.
 3. **WireGuard is in the base system; ZeroTier is an extra package.** On RouterOS, WireGuard is
    part of the `routeros` package we already netinstall; ZeroTier is a separate `.npk` we would
    also have to fetch and keep versioned. On OpenWrt, the ZeroTier package installed at runtime
@@ -320,13 +328,43 @@ will accept one is `unverified` and is the one thing that could turn a bad build
 return-to-vendor unit); **2)** confirm the modem registers and passes traffic under upstream
 OpenWrt on our carrier, on the bench, not in theory.
 
-### 3.1a The KAT-K500A is still the open one
+### 3.1a The KAT-K500A — answered on real hardware 2026-12-05
 
-Katalyst publishes firmware as `.bin` downloads only; there is no source tree and no builder.
-If the K500A is the same MT7981 + SDN62-class board as the XE3000 then the upstream definition
-may work, but that is an assumption about a rebrand we have **not** verified against hardware.
-First action on the first KAT unit that arrives: read `/tmp/sysinfo/board_name`, the DTS
-compatible string, and `ubus call system board` — those three answer it in a minute.
+Measured on the lab unit (`Spark`, device 74), not inferred:
+
+| Question | Answer |
+|---|---|
+| Board identity | `board_name` = **`glinet,xe3000-emmc`**, model `KAT-K500A` |
+| Device tree | `compatible` = `glinet,xe3000-emmc,mediatek,mt7981` |
+| Vendor firmware | `glversion` **4.7.17**, OpenWrt 21.02-SNAPSHOT, target `mediatek/mt7981` |
+| ROM uci-defaults | **69 scripts** (`00-gl-hw-env`, `01_gl_system`, `02_gl_wifi`, `03_gl_switch`, …) |
+| Reset handler | vendor `/etc/rc.button/reset` present (not stock OpenWrt's) |
+| `/var` | **symlink to `tmp`** — RAM, confirmed |
+| Provisioning flag | `glconfig.general.inited = 1` |
+
+**So it is a genuine GL.iNet XE3000 build, rebranded.** Katalyst did not fork the platform; the
+reset hook, the firmware stack and the board identity are GL's. That settles the KAT question in
+the useful direction: the device is not a bespoke platform we would have to reverse-engineer.
+
+**But it does not follow that we can flash it today.** `board_name` is `glinet,xe3000-emmc` and
+upstream defines only `SUPPORTED_DEVICES := glinet,gl-xe3000` (plain XE3000, DTS
+`mt7981a-glinet-gl-xe3000.dts`, `compatible = "glinet,gl-xe3000"`). Upstream carries
+**no `-emmc` variant for this board**, and `sysupgrade`'s compatibility check compares
+`/tmp/sysinfo/board_name` against the image's supported list literally. So an upstream image
+would be refused by the device's own check before a byte was written — which is the safe
+outcome, not a disaster, but it means **an upstream image is not flashable on this unit as it
+stands**.
+
+Three ways forward, in order of preference:
+1. **Contribute/backport an `-emmc` device definition** (a second DTS alias on the same
+   hardware, as upstream already does for other boards that ship in emmc and nand variants).
+   Correct, and reusable.
+2. **Confirm whether the plain XE3000 image is safe on this board** before ever using
+   `--force`. The eMMC vs NAND difference is a storage-layout difference, and flashing the
+   wrong layout is how a unit becomes a U-Boot recovery job.
+3. Keep the vendor image and give up reset-survival on this model — the documented fallback.
+
+Nothing here blocks the MikroTik work, and no OpenWrt unit is in the field yet.
 
 ### 3.1b Nothing here is urgent, and that matters
 
