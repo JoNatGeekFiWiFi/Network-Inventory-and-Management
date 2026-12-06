@@ -66,6 +66,23 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
   ok(threw, `refuses missing input: ${JSON.stringify(bad)}`);
 }
 
+// ---- it ships the rpcd ACL the platform needs -------------------------------------------------------
+//
+// The platform drives routers through a pinned rpcd session. That session is only authorised by an
+// ACL group. GL 4.8.5 dropped LuCI (and luci-base.json with it), so on those units session.login
+// returned acl_group=nil and every session-based uci/file call failed with ubus status 6. Baking
+// our own ACL into ROM removes the dependency on any vendor packaging and survives a reset.
+{
+  const m = s.match(/cat > "\$ACL" <<'NETINV_ACL'\n([\s\S]*?)\nNETINV_ACL/);
+  ok(!!m, 'the bootstrap writes an rpcd ACL file');
+  let acl = null; try { acl = JSON.parse(m[1]); } catch {}
+  ok(acl && acl.netinv && acl.netinv.read && acl.netinv.write, 'and it is valid JSON with read and write sections');
+  ok(acl && acl.netinv.read.ubus.uci && acl.netinv.write.ubus.uci, 'granting uci over ubus, which is what the driver calls');
+  ok(acl && acl.netinv.write.ubus.file, 'and file, for writing the blocklist loader');
+  ok(!/luci/i.test(m[1]), 'without depending on LuCI packaging');
+  ok(s.includes('chmod 644 "$ACL"'), 'installed with readable permissions');
+}
+
 // A single quote in a value must not break out of the shell string.
 const quoted = bootstrapScript({ baseUrl: "https://a.test/it's", token: 't' });
 ok(quoted.includes("it'\\''s"), 'escapes quotes in values');

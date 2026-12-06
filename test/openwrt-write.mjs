@@ -104,6 +104,27 @@ const drv = (r, dev = {}) => createDriver({ mgmt_address: '10.1.1.1', admin_pass
   ok(blocklistPlan(fw, []).every(o => o.op === 'delete') && blocklistPlan(fw, []).length === 2, 'emptied list → both removed');
 
   ok(add[1].values.src === 'wan', 'the drop is a WAN-zone rule (lands in zone_wan_input, not appended to INPUT)');
+
+  // One section, one owner. The stage-2 generator used to write its own `netinv_bl_drop` with
+  // src='*', which fw3 put in the generic INPUT chain after the RELATED,ESTABLISHED accept. Both
+  // rules were emitted, the driver's verifier looked for its own and rejected a change that had
+  // applied, and every blocklist push rolled back. Measured on the lab unit.
+  {
+    const conflicted = {
+      [BL_SET]: { '.type': 'ipset', '.index': 5, name: BL_SET, storage: 'hash' },
+      netinv_bl_drop: { '.type': 'rule', '.index': 0, name: 'netinv: threat blocklist', src: '*', ipset: BL_SET, target: 'DROP' }
+    };
+    const p = blocklistPlan(conflicted, ['203.0.113.5'], { loader: '/etc/netinv/load-x.sh' });
+    ok(p.some(o => o.op === 'delete' && o.section === 'netinv_bl_drop'), 'a competing src=* drop rule for the same set is removed');
+    ok(p.filter(o => o.name === BL_RULE || o.section === BL_RULE).length === 1, 'exactly one blocklist drop rule survives');
+    const keep = {
+      [BL_SET]: { '.type': 'ipset', name: BL_SET, storage: 'hash' },
+      [BL_RULE]: { '.type': 'rule', '.index': 0, name: 'netinv: threat blocklist', src: 'wan', ipset: BL_SET, target: 'DROP' },
+      other_drop: { '.type': 'rule', '.index': 2, src: 'lan', ipset: 'other_set', target: 'DROP' }
+    };
+    const p2 = blocklistPlan(keep, ['203.0.113.5'], { loader: '/etc/netinv/load-x.sh' });
+    ok(!p2.some(o => o.section === BL_RULE && o.op === 'delete') && !p2.some(o => o.section === 'other_drop'), 'an already-correct rule, and a drop for a different set, are left alone');
+  }
   const withAllow = { cfg01: { '.type': 'defaults', '.index': 0 }, cfg02: { '.type': 'zone', '.index': 1 }, cfg03: { '.type': 'rule', name: 'Allow-SSH', '.index': 2 } };
   const ord = blocklistPlan(withAllow, ['203.0.113.5']).find(o => o.op === 'order');
   ok(ord && ord.sections.join() === 'cfg01,cfg02,netinv_blocklist_drop,cfg03', 'new drop is ordered ahead of the existing Allow-* rules');
