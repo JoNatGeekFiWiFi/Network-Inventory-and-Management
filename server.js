@@ -720,14 +720,21 @@ app.put('/api/devices/:id/iface-role', requireNoc, (req, res) => {
  */
 async function pollDeviceCore(d) {
   const key = platformOf(d);
-  if (key === 'routeros') return pollRouterOS(d);
+  // One capture implementation, shared with the scheduled pass. Poll also refreshes the LAN/DNS
+  // columns so pressing Poll fills them in immediately instead of waiting for the next five-minute
+  // tick — and so there is only one place this logic can be wrong.
+  const captured = async (out) => {
+    try { if (ctx.monitoring && ctx.monitoring.captureLan) await ctx.monitoring.captureLan(d); } catch {}
+    return out;
+  };
+  if (key === 'routeros') return captured(await pollRouterOS(d));
   if (key === 'unknown') {
     throw Object.assign(
       new Error(`${d.name} is set to "Not managed from here", so there is nothing to poll. Set its Platform to poll it.`),
       { http: 400 }
     );
   }
-  return pollViaDriver(d, key);
+  return captured(await pollViaDriver(d, key));
 }
 
 /**

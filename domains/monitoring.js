@@ -464,6 +464,8 @@ export default function registerMonitoring(app, ctx) {
       dnsServers = normaliseDns(j && j.servers);
     } else if (st === 'openwrt') {
       const run = (argv) => sshExec({ host: d.mgmt_address, username: d.admin_username || 'root', password: d.admin_password, timeoutMs: 6000, argv });
+      // LAN addressing. UCI is the configured truth; `ip addr` is the fallback for a unit whose LAN
+      // is set by a vendor script or a DHCP-served address rather than a static uci option.
       try {
         const ip = await run(['uci', 'get', 'network.lan.ipaddr']);
         const nm = await run(['uci', 'get', 'network.lan.netmask']);
@@ -472,11 +474,28 @@ export default function registerMonitoring(app, ctx) {
           const bits = maskToBits(nm && nm.ok ? String(nm.stdout).trim() : '255.255.255.0');
           if (bits && isPrivateV4(addr)) lanAddress = `${addr}/${bits}`;
         }
+        if (!lanAddress) {
+          // GL stock firmware and some vendor images put the LAN in board.d rather than in a uci
+          // option, so ask the kernel what the bridge actually has.
+          const dev = await run(['uci', 'get', 'network.lan.device']);
+          const name = (dev && dev.ok && String(dev.stdout || '').trim()) || 'br-lan';
+          const a = await run(['ip', '-4', '-o', 'addr', 'show', 'dev', name]);
+          if (a && a.ok) {
+            const m = String(a.stdout || '').match(/inet (\d+\.\d+\.\d+\.\d+\/\d+)/);
+            if (m) lanAddress = extractLanAddress([{ address: m[1], interface: name }], { mgmtAddress: d.mgmt_address, lanIfaces: [name] }) || lanAddress;
+          }
+        }
       } catch {}
-      try {
-        const dn = await run(['uci', 'get', 'network.lan.dns']);
-        if (dn && dn.ok) dnsServers = normaliseDns(dn.stdout);
-      } catch {}
+      // DNS, in the order that reflects intent. Only an *explicitly configured* resolver is
+      // captured: a carrier-supplied one arrives per-session on the modem and would be baked into
+      // another site's default config as a stale address.
+      for (const key of ['network.lan.dns', 'dhcp.@dnsmasq[0].server', 'network.wan.dns']) {
+        if (dnsServers) break;
+        try {
+          const r = await run(['uci', 'get', key]);
+          if (r && r.ok) dnsServers = normaliseDns(String(r.stdout || '').replace(/\s+/g, ' ').trim());
+        } catch {}
+      }
     }
 
     if (!lanAddress && !dnsServers) return;
