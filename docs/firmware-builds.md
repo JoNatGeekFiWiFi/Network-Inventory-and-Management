@@ -1,0 +1,116 @@
+# Firmware builds: what we make and how
+
+**Status:** proven on hardware 2026-12-05. Not yet a repeatable script — that is the next step.
+
+The XE3000/KAT-K500A fleet runs **GL.iNet's own XE3000 image with our bootstrap baked into the
+ROM squashfs**. Not an upstream OpenWrt build: the 5G modem is driven by a vendor kernel module
+(`pcie_mhi`) and a vendor netifd protocol (`qcm`) that upstream does not carry, so an upstream
+image has no cellular stack. See `docs/default-config-spec.md` §3.1a-3.
+
+## Which base
+
+**GL 4.8.5** (2026-11-25), from GL's own download API — not the Katalyst partner rebuild.
+
+```
+https://firmware-api.gl-inet.com/cloud-api/model/info?model=xe3000
+```
+
+Verified: GL's image and the Katalyst rebuild both report device-tree
+`compatible = "glinet,xe3000-emmc", "mediatek,mt7981"`. Katalyst's is a rebrand of GL's, eight
+minor versions older.
+
+| | Value |
+|---|---|
+| Vendor image | `xe3000-4.8.5_release1-906-1124-1795497320.bin` |
+| Vendor sha256 | `47322ad7050f4935d275b8e2d16db93559fe40e3ef3061cb6dcf234e967e4b3d` |
+| Our image sha256 | `22a34f72e63236e8aeb038a092687952d4b44290ebddc6523e0e68c328b8a076` (test build, boot-verified) |
+
+**Keep the vendor `.bin` for whatever release an image was made from.** It is the recovery path.
+
+## The loop
+
+```sh
+# 1. unpack
+tar -xf vendor.bin                                   # -> sysupgrade-glinet_gl-xe3000/{CONTROL,kernel,root}
+unsquashfs -d rootfs sysupgrade-glinet_gl-xe3000/root
+
+# 2. inject (see "What goes in" below)
+mkdir -p rootfs/etc/netinv
+cp 99-netinv rootfs/etc/uci-defaults/99-netinv && chmod 755 rootfs/etc/uci-defaults/99-netinv
+
+# 3. repack — the flags matter, they must match the vendor's
+mksquashfs rootfs newroot -comp xz -b 262144 -noappend
+
+# 4. rebuild the tar with the vendor's member names and no extra metadata
+mkdir -p build/sysupgrade-glinet_gl-xe3000
+cp sysupgrade-glinet_gl-xe3000/{CONTROL,kernel} build/sysupgrade-glinet_gl-xe3000/
+cp newroot build/sysupgrade-glinet_gl-xe3000/root
+cd build && tar --format=gnu --owner=0 --group=0 -cf ../our-image.bin sysupgrade-glinet_gl-xe3000
+
+# 5. verify before it goes anywhere near a router
+unsquashfs -l <(tar -xOf our-image.bin sysupgrade-glinet_gl-xe3000/root) | grep 99-netinv
+```
+
+Proven timings: unpack 0.3 s, repack ~8 s, image 62.1 MB → 62.4 MB. File lists differ by exactly
+the one file added (5,040 → 5,041 entries).
+
+## What goes in
+
+`/etc/uci-defaults/99-netinv` — the stage-1 bootstrap. It lands in the ROM squashfs, so a factory
+reset makes it reappear and re-run. It must **exit 0** to be consumed; non-zero keeps it for the
+next boot (useful: a "no network yet" case retries rather than being lost).
+
+It carries **no credentials**. Anything secret is fetched over HTTPS at first boot.
+
+## Flash, and the two ways it silently does nothing
+
+```sh
+# on the device, detached so the flash survives the SSH session closing
+start-stop-daemon -S -b -x /sbin/sysupgrade -- -v /tmp/our-image.bin
+```
+
+- **`nohup` does not exist** on this busybox. Neither does `setsid`. `start-stop-daemon -b` works.
+- A flash launched with a plain `&` can die with the SSH session — the device never drops, nothing
+  is written, and the log says nothing. **Confirm the device actually reboots (~200 s here)**; if
+  uptime keeps climbing, the flash never started.
+
+**Keep the configuration.** sysupgrade does by default, and it matters: the ZeroTier/management
+identity lives in `/etc/config/zerotier`, in the overlay. Flashing without it returns a unit with
+no remote path.
+
+## Safety gate on the device
+
+This firmware family does **not** enforce image signatures, which is why surgery is possible:
+
+- `/lib/upgrade/fwtool.sh` has a signature path, gated on `REQUIRE_IMAGE_SIGNATURE`.
+- `/usr/bin/ucert` is **absent**, so the check cannot fail.
+- `platform_check_image` for `*emmc*` boards only checks for `ustar` at offset 257.
+- `Image metadata not present` is emitted and harmless.
+
+**Always run `sysupgrade -T` first.** It validates and exits before writing.
+
+## Verified 2026-12-05
+
+Flashed the lab unit (KAT-K500A, `glinet,xe3000-emmc`) from 4.7.17 to our 4.8.5 build:
+
+- Firmware: `4.8.5` · boot clean
+- Bootstrap present at `/rom/etc/uci-defaults/99-netinv`, **ran** at first boot, then was consumed
+- Keep-config preserved ZeroTier — the unit came back on its management address
+- 5G modem up on a carrier address, default route via `rmnet_mhi0`, internet working
+- LAN `192.168.8.1/24` intact
+- The device dropped ~8 s after launch and returned at ~200 s
+
+Not yet proven: that the bootstrap **re-runs after a factory reset**. It is in ROM, which is the
+mechanism, but the reset itself has not been done — a reset wipes the ZeroTier identity and needs
+physical access to recover. That test belongs on a unit we can reach by cable.
+
+## Not done yet, and needed before this is routine
+
+1. **Script the loop.** `tools/build-firmware.sh` — take a version, fetch the vendor image, verify
+   its sha256, inject, repack, verify, and print both hashes. Doing this by hand per GL release is
+   how a mistake gets through.
+2. **An OpenWrt stage-2 generator.** `/provision/config/:serial` currently refuses OpenWrt devices
+   because no generator exists (it used to serve them a RouterOS script). Until that exists the
+   baked bootstrap can only report that it ran; it has nothing to fetch.
+3. **Pin the squashfs tool.** Two people repacking the same base with different `mksquashfs`
+   versions get different images. Record the tool version alongside the hash.

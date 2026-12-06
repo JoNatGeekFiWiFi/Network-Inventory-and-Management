@@ -679,6 +679,15 @@ export default function registerNetwork(app, ctx) {
       try { audit({ user: { email: 'router:' + serial } }, 'provision_miss', 'serial#' + serial, 'no active device'); } catch {}
       return res.status(404).type('text/plain').send('# unknown device');
     }
+    // A RouterOS script sent to an OpenWrt device is worse than nothing: it would be sourced by
+    // busybox shell and fail line by line, possibly while the unit is mid-reset. Refuse explicitly
+    // until an OpenWrt generator exists, rather than serving the wrong dialect.
+    if (platformOf(d) !== 'routeros') {
+      try { audit({ user: { email: 'router:' + serial } }, 'provision_refused', 'device#' + d.id,
+        'no ' + platformOf(d) + ' generator yet'); } catch {}
+      return res.status(501).type('text/plain').send(
+        '# no configuration generator for ' + platformOf(d) + ' yet — refusing rather than serving a RouterOS script');
+    }
     const r = buildRouterOS(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { fleet: fleetLan() });
     if (!r.ok) {
       // Serving a configuration that failed its own checks is how a router comes back broken.
