@@ -147,6 +147,25 @@ default route. With that in place the same reset completed with no human involve
 bootstrap also restored the WAN. Reset survival has to include the path to the platform, not just
 the configuration the platform sends.
 
+## Built artifacts
+
+Images are **not** in git. They embed the provisioning token, and this repo is public — so the
+binary is the one thing here that must not be committed. It also cannot live in `/tmp` on the
+server, which is tmpfs and loses its contents on reboot.
+
+| Image | sha256 | Notes |
+|---|---|---|
+| `netinv-final.bin` | `39c07b498baf4b7347c141a734860256b61456077f59c2752e32c6ccbc520a0d` | **current** — APN rotation, installer, no respawn |
+| `netinv-apn.bin` | `4d8c6b691db97d50f11b070d8a81a18655d2665bf0970895f79ea28f29a4ec9f` | superseded — had the respawn loop |
+
+Stored on the management server at `/mnt/netinv-data/firmware/` (mode 700, not tmpfs).
+
+Any image can be rebuilt from this repo plus the vendor base: verify the base against
+`47322ad7050f4935d275b8e2d16db93559fe40e3ef3061cb6dcf234e967e4b3d`, render the bootstrap with
+`bootstrapScript()` from `lib/defaultconfig/bootstrap.js`, unsquashfs, inject to
+`/etc/uci-defaults/99-netinv`, mksquashfs, tar. The flash procedure is the same
+`sysupgrade -T` → `sysupgrade -v` in the section above.
+
 ## Not done yet, and needed before this is routine
 
 1. **Script the loop.** `tools/build-firmware.sh` — take a version, fetch the vendor image, verify
