@@ -67,7 +67,11 @@ const SETTINGS = {
   // Every section we create is named, so a second run updates rather than duplicating.
   const anon = s.match(/uci\s+add\s+[a-z]+/gi) || [];
   ok(anon.length === 0, 'no anonymous uci add — a second run cannot duplicate sections');
-  ok(/uci set firewall\.netinv_bl_drop=rule/.test(s), 'the blocklist rule is a named section');
+  // Must match the section name the fleet driver manages (lib/drivers/openwrt-write.js BL_RULE),
+  // otherwise two drop rules exist for the same set and the driver's verifier rejects its own work.
+  ok(/uci set firewall\.netinv_blocklist_drop=rule/.test(s), 'the blocklist rule is a named section');
+  ok(/uci set firewall\.netinv_blocklist_drop\.src='wan'/.test(s), 'and it is a WAN-zone rule, the same placement the driver verifies');
+  ok(/uci delete firewall\.netinv_bl_drop/.test(s), 'and any older-name rule is cleared so the two cannot coexist');
   ok(/uci set dhcp\.lan=dhcp/.test(s) && /if ! uci -q show dhcp \| grep -q/.test(s), 'the DHCP server is only created if absent');
   ok(/\[ -f "\/etc\/config\/\$c" \] && cp/.test(s), 'snapshot skips configs that do not exist');
 }
