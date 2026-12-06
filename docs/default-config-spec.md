@@ -420,6 +420,75 @@ Preference order, updated:
 
 Nothing here blocks the MikroTik work, and no OpenWrt unit is in the field yet.
 
+### 3.1a-2 Which image is easiest to modify — tested, not guessed (2026-12-05)
+
+Three candidate sources, and they are not close.
+
+| | Source available? | Build effort | Proven? |
+|---|---|---|---|
+| **Modify the vendor image** (add our file, repack) | Not needed | ~10 seconds of work | **Yes — validated on the unit** |
+| GL's own source (`gl-image` SDK) | Yes, 1.5 GB repo | Hours; containerised build | N/A — does not cover this model |
+| Upstream OpenWrt + alias | Yes | Hours; full build tree | Partly |
+| Katalyst source | **Does not exist** | — | — |
+
+**Vendor image surgery works, and I proved it end to end.** The sequence, all measured:
+
+```
+unsquashfs vendor/root          -> 7188 entries, 0.3 s
+add etc/uci-defaults/99-netinv  -> one file
+mksquashfs -comp xz -b 262144   -> 7.8 s, 59.1 MB -> 59.4 MB
+tar -cf image.bin sysupgrade-*/ -> structure identical to the vendor's
+sysupgrade -T image.bin         -> ACCEPTED (rc=0) on the live unit
+```
+
+The rebuild is faithful: 7188 files in, 7189 out, and the only difference between the two file
+lists is our own file. Permissions and timestamps carry through.
+
+**Why the device accepts it** — this was the decisive check, not an assumption:
+`/lib/upgrade/fwtool.sh` has a signature path, but it is gated on `REQUIRE_IMAGE_SIGNATURE`, and
+**`/usr/bin/ucert` is absent on this unit**, so the check cannot fail. `platform_check_image` for
+`*emmc*` boards validates only that the file begins with `ustar` at offset 257. The message
+`Image metadata not present` appears and is harmless.
+
+**This delivers exactly what we needed:** the file lands in the ROM squashfs, so
+`/etc/uci-defaults/99-netinv` re-runs after a factory reset. Same mechanism as an OpenWrt image
+built ourselves, without building one.
+
+**Why the alternatives lose:**
+
+- **GL's `gl-image` SDK** is real and current (pushed Oct 2026) but ships configs for **one model**
+  (`gl-mt3600be`) at 4.8.7 and 4.9.0. There is no XE3000 config. Worse, its three configs are
+  explicit: `open-source` (GL proprietary modules **excluded**), `baseline` (the shipping build
+  with proprietary modules — described as "internal"), and `ccs-validation`. The one that would
+  reproduce our firmware is the internal one. Not a path we can take.
+- **Katalyst publishes no source at all** — the two `katalyst*` GitHub accounts are unrelated
+  companies. Their firmware is `.bin` only, which is exactly why surgery is the route.
+- **Upstream OpenWrt** is legitimate and reproducible, but it is a build tree, not an afternoon,
+  and it drops GL's UI **and `gl_modem`** — which our own GPS polling calls
+  (`lib/openwrt-gps.js`). We would be trading a proven 10-second process for a multi-hour one
+  that loses a feature we use.
+
+**Honest costs of surgery, which do not go away:**
+
+1. **Per-release work.** Every vendor update means repeating the unpack/inject/repack by hand.
+   That is scriptable (`tools/` has a natural home) but it is ours to maintain, and a vendor
+   release that changes partition layout breaks it silently.
+2. **We inherit their security posture.** No upstream CVE fixes, no kernel updates, no audit
+   trail. Their build, their bugs, forever.
+3. **We would be redistributing modified vendor firmware.** For our own devices in our own fleet
+   this is ordinary and defensible; shipping it to customers as *our* firmware is a licensing
+   question I am not qualified to settle, and I would want that answered before it leaves the lab.
+4. **Not reproducible.** Two people doing surgery on the same `.bin` produce byte-different images
+   unless they pin the squashfs tool and its options.
+
+**Recommendation:** surgery as the delivery mechanism *now*, because it is proven and it routes
+around a licensing wall; upstream-building later, if the fleet justifies it. Record the exact
+vendor version and the squashfs command in the image, so a unit in the field can answer "what am
+I actually running".
+
+One thing not yet proven: we have validated the image is *accepted*, not that the device **boots**
+it. That is the remaining test and it is a flash — which is why it should be deliberate.
+
 ### 3.1b Nothing here is urgent, and that matters
 
 There is currently **no OpenWrt device in inventory** — all seven units are record-typed as
