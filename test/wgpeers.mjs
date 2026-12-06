@@ -11,6 +11,7 @@
 //     in firewall rules, monitoring and somebody's notes. A router pulled for an RMA and put back
 //     must return on the SAME address, or all of those quietly point at whatever took its number.
 import { nextFreeAddress, hubAddress, capacity } from '../lib/ipam.js';
+import { duplicateAddresses } from '../lib/wghub.js';
 
 const B = process.env.BASE ?? 'http://localhost:3000'; let cookie = '';
 async function call(p, { method = 'GET', body } = {}) {
@@ -179,6 +180,28 @@ await login('admin@geekitek.test', 'admin123');
   // A config is a private key and a route onto the management overlay.
   ok((await call('/api/wireguard/peers/1/config')).status === 403, 'and a config cannot be read by support');
   await login('admin@geekitek.test', 'admin123');
+}
+
+// ---- one peer per overlay address --------------------------------------------------------------
+// WireGuard allows ONE peer per allowed-ip. Applying two peers with the same address does not
+// fail loudly: the later peer takes the address and the earlier is left with none, so a router
+// that was reachable simply stops being. That happened for real — a staff phone peer and a router
+// both held 10.147.21.2, and a sync stripped the router's address.
+{
+  const K = (seed) => { const b = Buffer.alloc(32); for (let i = 0; i < 32; i++) b[i] = (seed.charCodeAt(0) + i * 7) & 0xff; return b.toString('base64'); };
+  const dupe = duplicateAddresses([
+    { name: 'Spark', publicKey: K('a'), allowedIps: '10.147.21.2/32' },
+    { name: "Jon's-iPhone", publicKey: K('b'), allowedIps: '10.147.21.2/32' }
+  ]);
+  ok(dupe.length === 1 && dupe[0].peers.join() === "Spark,Jon's-iPhone", 'two peers on one address are both named, so the conflict can be resolved');
+  ok(duplicateAddresses([
+    { name: 'Spark', publicKey: K('a'), allowedIps: '10.147.21.2/32' },
+    { name: 'Ironwood', publicKey: K('b'), allowedIps: '10.147.21.3/32' }
+  ]).length === 0, 'distinct addresses are clean');
+  ok(duplicateAddresses([
+    { name: 'bad', publicKey: 'not-a-key', allowedIps: '10.147.21.2/32' },
+    { name: 'ok', publicKey: K('b'), allowedIps: '10.147.21.2/32' }
+  ]).length === 0, 'an unusable key is not counted as a claimant');
 }
 
 console.log(`RESULT: ${pass} passed, ${fail} failed`);
