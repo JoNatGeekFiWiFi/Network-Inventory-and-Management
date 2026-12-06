@@ -3139,9 +3139,11 @@ async function renderSettings() {
       <div class="help">Leave blank to use what the fleet reports. A device being configured keeps its own subnet if we already know it, so a reset unit always comes back where it was.</div>
       <div class="grid2">${field('LAN address', 'prov_lan_address', s.prov_lan_address, { mono: true, ph: (s.prov_lan_suggested && s.prov_lan_suggested.value) ? s.prov_lan_suggested.value + ' (from fleet)' : '192.168.88.1/24' })}${field('DNS servers', 'prov_dns_servers', s.prov_dns_servers, { mono: true, ph: (s.prov_dns_suggested && s.prov_dns_suggested.value) ? s.prov_dns_suggested.value + ' (from fleet)' : '1.1.1.1,8.8.8.8' })}</div>
       ${(s.prov_lan_suggested && s.prov_lan_suggested.count) || (s.prov_dns_suggested && s.prov_dns_suggested.count) ? `<div class="help">
-        Fleet reports: <span class="mono">${esc((s.prov_lan_suggested && s.prov_lan_suggested.value) || '—')}</span> on ${s.prov_lan_suggested ? s.prov_lan_suggested.count : 0} of ${s.prov_lan_suggested ? s.prov_lan_suggested.total : 0} router(s),
-        DNS <span class="mono">${esc((s.prov_dns_suggested && s.prov_dns_suggested.value) || '—')}</span> on ${s.prov_dns_suggested ? s.prov_dns_suggested.count : 0}.
-        <button class="btn" style="margin-left:8px" onclick="fillLanFromFleet()"><i class="ti ti-wand"></i> Use fleet values</button></div>` : `<div class="help">No router has reported a LAN address yet — the documented defaults apply until one does.</div>`}
+        ${s.prov_lan_suggested && s.prov_lan_suggested.usable === false && s.prov_lan_suggested.total > 1
+          ? `No single LAN subnet is common enough to suggest — the fleet reports ${s.prov_lan_suggested.total} routers across different subnets${s.prov_lan_suggested.tied ? ' (an even split)' : ''}. Each device still keeps its own subnet when it is configured; set a value here only if you want a house default for new units.`
+          : `Fleet reports: <span class="mono">${esc((s.prov_lan_suggested && s.prov_lan_suggested.value) || '—')}</span> on ${s.prov_lan_suggested ? s.prov_lan_suggested.count : 0} of ${s.prov_lan_suggested ? s.prov_lan_suggested.total : 0} router(s),
+        DNS <span class="mono">${esc((s.prov_dns_suggested && s.prov_dns_suggested.value) || '—')}</span> on ${s.prov_dns_suggested ? s.prov_dns_suggested.count : 0}.`}
+        ${(s.prov_lan_suggested && s.prov_lan_suggested.usable) || (s.prov_dns_suggested && s.prov_dns_suggested.usable) ? `<button class="btn" style="margin-left:8px" onclick="fillLanFromFleet()"><i class="ti ti-wand"></i> Use fleet values</button>` : ''}</div>` : `<div class="help">No router has reported a LAN address yet — the documented defaults apply until one does.</div>`}
       ${field('Generic admin password', 'prov_admin_password', '', { mono: true, ph: s.has_prov_admin_password ? 'unchanged' : 'admin password for fresh units' })}
       <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap"><button class="btn primary" onclick="saveProv()"><i class="ti ti-check"></i> Save</button>
       <button class="btn" onclick="regenProv()" title="Replace the provisioning token — configs already on routers keep the old token and will stop phoning home until re-loaded"><i class="ti ti-refresh"></i> Regenerate token</button></div>
@@ -3463,9 +3465,9 @@ async function saveProv() {
 async function fillLanFromFleet() {
   try {
     const s = await api('/settings');
-    const lan = s.prov_lan_suggested && s.prov_lan_suggested.value;
-    const dns = s.prov_dns_suggested && s.prov_dns_suggested.value;
-    if (!lan && !dns) return toast('No router has reported a LAN address yet');
+    const lan = s.prov_lan_suggested && s.prov_lan_suggested.usable ? s.prov_lan_suggested.value : null;
+    const dns = s.prov_dns_suggested && s.prov_dns_suggested.usable ? s.prov_dns_suggested.value : null;
+    if (!lan && !dns) return toast('No single value is common enough across the fleet to suggest');
     const body = {};
     if (lan) body.prov_lan_address = lan;
     if (dns) body.prov_dns_servers = dns;

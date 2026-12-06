@@ -66,12 +66,24 @@ const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m);
   ok(extractLanAddress(null, {}) === null, 'null is tolerated');
 }
 
-// ---- most common, and stable on ties ---------------------------------------------------------
+// ---- most common, and refusing to suggest a collision --------------------------------------
 {
-  ok(mostCommon(['a', 'a', 'b']).value === 'a', 'the most frequent wins');
+  ok(mostCommon(['a', 'a', 'b']).value === 'a', 'a clear majority is suggested');
   ok(mostCommon(['a', 'a', 'b']).count === 2, 'the count is reported');
-  ok(mostCommon(['b', 'a']).value === 'a', 'a tie breaks deterministically (not by input order)');
-  ok(mostCommon(['a', 'b']).value === 'a', 'and the same way whichever way the tie is given');
+  ok(mostCommon(['a', 'a', 'b']).usable === true, 'a majority is marked usable');
+
+  // The case that matters: two sites on different subnets, one vote each. Suggesting either one
+  // would put a new unit on a collision course with that customer.
+  const tie = mostCommon(['10.17.17.1/24', '10.148.38.1/24']);
+  ok(tie.value === null, 'a tie yields no suggestion at all');
+  ok(tie.usable === false, 'and is marked unusable');
+  ok(tie.total === 2, 'the tie still reports what it saw');
+
+  const single = mostCommon(['10.17.17.1/24']);
+  ok(single.value === null, 'one device agreeing is not a majority — no suggestion');
+  ok(single.count === 1, 'the single observation is reported');
+
+  ok(mostCommon(['a', 'a', 'a', 'b']).value === 'a', 'three of four is a majority');
   ok(mostCommon([]).value === null, 'no values, no suggestion');
   ok(mostCommon([null, '', undefined]).value === null, 'blank values are ignored');
 }
