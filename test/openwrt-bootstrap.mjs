@@ -1,0 +1,83 @@
+// The OpenWrt stage-1 bootstrap: the ROM script that has to survive a factory reset.
+//
+// These assert the properties that make the reset story work. Two of them exist because the thing
+// they check was measured failing on hardware, not because it seemed like a good idea:
+//
+//   - No `respawn`: procd restarts the *instance* on exit, which skips start_service's done-check.
+//     On the lab unit that re-applied the entire configuration every minute, forever.
+//   - The APN list is baked in: a reset wipes the modem APN and the vendor does not restore it, so
+//     without a list in ROM the unit has no WAN and therefore no way to fetch the config that
+//     would give it one.
+
+import { execFileSync } from 'node:child_process';
+import { writeFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { bootstrapScript, DEFAULT_APNS, DEFAULT_APN_WAIT, DEFAULT_APN_ROUNDS } from '../lib/defaultconfig/bootstrap.js';
+
+let pass = 0, fail = 0;
+const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m); };
+
+const GEN = () => bootstrapScript({ baseUrl: 'https://management.example.test', token: 'tok-123' });
+
+// ---- shape ---------------------------------------------------------------------------------------
+const s = GEN();
+ok(s.startsWith('#!/bin/sh'), 'is a shell script');
+ok(s.includes('/etc/netinv/fetch.sh'), 'installs the fetcher');
+ok(s.includes('/etc/init.d/netinv-provision'), 'installs a procd service');
+ok(s.endsWith('exit 0\n'), 'exits 0 so uci-defaults consumes it');
+
+// ---- the reset-survival properties ---------------------------------------------------------------
+ok(!/procd_set_param respawn/.test(s),
+  'no respawn: procd would restart the instance past the done-check and re-apply every minute');
+ok(s.includes('[ -f /etc/netinv/done ] && return 0'), 'start_service is a no-op once provisioned');
+ok(s.includes('[ -f /etc/netinv/done ] && exit 0'), 'the script also guards itself, for manual restarts');
+
+// ---- APN rotation ---------------------------------------------------------------------------------
+ok(s.includes('NETINV_APNS='), 'carries an APN list');
+for (const apn of DEFAULT_APNS) ok(s.includes(apn), `APN ${apn} is in the list`);
+ok(s.includes(`NETINV_APN_WAIT=${DEFAULT_APN_WAIT}`), 'bounded wait per APN');
+ok(s.includes(`NETINV_APN_ROUNDS=${DEFAULT_APN_ROUNDS}`), 'bounded number of rounds');
+ok(s.includes('try_apn') && s.includes('ensure_wan'), 'has a rotation loop');
+ok(s.includes("uci set network.modem_0001.apn="), 'sets the modem APN');
+ok(s.includes("have_route()") && s.includes("grep -q '^default'"),
+  'decides success by default route, not by the modem claiming to be up');
+ok(s.includes('/etc/init.d/network reload'), 'reloads network between APN attempts');
+
+// A reset can remove the modem interface entirely, so the script must be able to recreate it.
+ok(s.includes('uci -q get network.modem_0001 >/dev/null 2>&1 ||'), 'creates the modem interface if absent');
+
+// ---- ordering: no fetch before there is a route ---------------------------------------------------
+const routeIdx = s.indexOf('ensure_wan ||');
+const fetchIdx = s.indexOf('wget -q -O');
+ok(routeIdx !== -1 && fetchIdx !== -1 && routeIdx < fetchIdx, 'gets a WAN before attempting the fetch');
+
+// ---- secrets ---------------------------------------------------------------------------------------
+ok(s.includes("NETINV_TOKEN='tok-123'"), 'carries the provisioning token');
+ok(!/admin_password|tech_password|private.?key/i.test(s), 'no device credentials in the ROM script');
+
+// ---- configuration is honoured, and bad input is refused -------------------------------------------
+const custom = bootstrapScript({ baseUrl: 'https://a.test', token: 't', apns: ['one', 'two'], apnWait: 5, apnRounds: 1 });
+ok(custom.includes("NETINV_APNS='one two'"), 'honours a custom APN list');
+ok(custom.includes('NETINV_APN_WAIT=5') && custom.includes('NETINV_APN_ROUNDS=1'), 'honours custom limits');
+for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'https://a.test', token: 't', apns: [] }]) {
+  let threw = false;
+  try { bootstrapScript(bad); } catch { threw = true; }
+  ok(threw, `refuses missing input: ${JSON.stringify(bad)}`);
+}
+
+// A single quote in a value must not break out of the shell string.
+const quoted = bootstrapScript({ baseUrl: "https://a.test/it's", token: 't' });
+ok(quoted.includes("it'\\''s"), 'escapes quotes in values');
+
+// ---- it has to be valid sh -------------------------------------------------------------------------
+const dir = mkdtempSync(join(tmpdir(), 'netinv-bs-'));
+const file = join(dir, 'bootstrap.sh');
+writeFileSync(file, s);
+let syntaxOk = true;
+try { execFileSync('sh', ['-n', file], { stdio: 'pipe' }); } catch { syntaxOk = false; }
+ok(syntaxOk, 'passes `sh -n`');
+
+// The runner parses this exact prefix; without it the suite counts as "did not report a result".
+console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);
