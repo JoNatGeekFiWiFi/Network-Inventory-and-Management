@@ -136,11 +136,11 @@ const SETTINGS = {
   const withPorts = build({ lanPorts: 'eth0,eth1' });
   ok(/add_list network\.@device\[0\]\.ports='eth0'/.test(withPorts), 'eth0 is bridged into the LAN');
   ok(/add_list network\.@device\[0\]\.ports='eth1'/.test(withPorts), 'eth1 is bridged into the LAN');
-  ok(/uci set network\.wan\.proto='none'/.test(withPorts), 'a WAN bound to one of those ports is disabled, so the socket is not left on a dead uplink');
+  ok(!/uci\s+(set|delete|add)\s+network\.wan\b/.test(withPorts), 'and it never touches network.wan — the safety check refuses that on a cellular unit, and a bridged port cannot be attached by netifd anyway');
   ok(/\[ -e \/sys\/class\/net\/eth0 \]/.test(withPorts), 'guarded on the port existing');
   const plain = build({});
   ok(!/add_list network\.@device\[0\]\.ports/.test(plain), 'unset leaves the vendor port layout alone');
-  ok(!/network\.wan\.proto='none'/.test(plain), 'and does not disable the WAN interface');
+  ok(!/uci\s+(set|delete|add)\s+network\.wan\b/.test(plain), 'and does not touch the WAN interface either');
 }
 
 console.log(`RESULT: ${pass} passed, ${fail} failed`);
