@@ -92,6 +92,18 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
   ok(/\[ -x \/etc\/init\.d\/gl-cloud \]/.test(s), 'guarded, so a build without it does not fail the bootstrap');
 }
 
+// ---- it retries in-service, not only on the next boot ------------------------------------------
+// Measured failure: the platform answered 409 while its safety check refused a generated config.
+// The unit fetched nothing and exited; procd does not respawn it, so it stayed unmanaged until a
+// power cycle. A unit that needs a person on site after a server-side fix is a truck roll.
+{
+  ok(/NETINV_MAX_TRIES=6/.test(s), 'the fetch loop is bounded, so a genuinely rejected config cannot spin forever');
+  ok(/while \[ "\$NETINV_TRIES" -lt "\$NETINV_MAX_TRIES" \]/.test(s), 'and it actually loops in this service');
+  ok(/platform refused: \$\(head -c 120/.test(s), 'a refusal body is logged, so the reason is visible in logread');
+  ok(!/^\s*wget -q -O \/tmp\/netinv-stage2\.sh "\$URL" 2>\/dev\/null \|\| \{ log "fetch failed; will retry"; exit 1; \}$/m.test(s),
+    'the old exit-on-first-failure path is gone');
+}
+
 // A single quote in a value must not break out of the shell string.
 const quoted = bootstrapScript({ baseUrl: "https://a.test/it's", token: 't' });
 ok(quoted.includes("it'\\''s"), 'escapes quotes in values');
