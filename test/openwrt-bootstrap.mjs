@@ -114,26 +114,24 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
   ok(trLine && trLine.includes("'\\r\\n'"), 'and the escapes survived into the generated script');
 }
 
-// ---- vendor defaults sort AFTER ours, so the disable must be re-asserted later -----------------
-// /etc/uci-defaults runs in lexical order and the vendor ships gl-cloud and
-// 99-detect-kmwan-config, which both sort after 99-netinv. Measured after a factory reset:
-// 99-netinv set enable=0 and the vendor script put it back to 1.
+// ---- vendor cloud is re-asserted; multi-wan is NOT touched -------------------------------------
+// /etc/uci-defaults runs in lexical order and the vendor ships gl-cloud, which sorts after
+// 99-netinv, so the installer's disable gets undone and the service has to re-assert it.
 //
-// But the two disables are NOT equally safe, and getting that wrong cost a reset unit its WAN:
-// kmwan supervises the cellular uplink on a fresh boot, so disabling it before ensure_wan leaves
-// the router with no WAN and no phone-home at all. gl-cloud has no such dependency.
+// kmwan is a different matter and must be left alone: lsmod shows a kmwan kernel module and
+// /proc/gl-kmwan/status reports the modem ACTIVE. It supervises the cellular uplink on these
+// units. Disabling it looks fine for a few minutes and then the uplink dies — measured on the lab
+// unit, which went off the network and did not come back. The stable control unit has it ENABLED.
 {
   ok(/netinv_disable_cloud\(\)/.test(s), 'gl-cloud is re-asserted by the service');
-  ok(/netinv_disable_multiwan\(\)/.test(s), 'and so is multi-wan');
-  ok(/^netinv_disable_cloud$/m.test(s), 'the cloud disable is called');
+  ok(/^netinv_disable_cloud$/m.test(s), 'and the re-assert is actually called');
   ok(/vendor cloud re-enabled by an earlier script/.test(s), 'with a log line saying why');
-
   const cloudAt = s.search(/^netinv_disable_cloud$/m);
-  const wanAt = s.search(/^ensure_wan \|\|/m);
-  const kmwanAt = s.search(/^netinv_disable_multiwan$/m);
   const doneAt = s.indexOf('[ -f /etc/netinv/done ] && exit 0');
-  ok(cloudAt > 0 && doneAt > 0 && cloudAt < doneAt, 'cloud is disabled before the done-marker guard, so it applies on every boot');
-  ok(wanAt > 0 && kmwanAt > wanAt, 'multi-wan is disabled ONLY after the WAN is up — disabling it first leaves a reset unit with no uplink');
+  ok(cloudAt > 0 && doneAt > 0 && cloudAt < doneAt, 'before the done-marker guard, so it applies on every boot');
+
+  ok(!/uci set kmwan\.global\.enable='0'/.test(s), 'kmwan is NEVER disabled — it is the kernel module keeping the cellular uplink up');
+  ok(!/\/etc\/init\.d\/kmwan (stop|disable)/.test(s), 'and its service is never stopped or unregistered');
 }
 
 // A single quote in a value must not break out of the shell string.
