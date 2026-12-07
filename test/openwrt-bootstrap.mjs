@@ -116,16 +116,24 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
 
 // ---- vendor defaults sort AFTER ours, so the disable must be re-asserted later -----------------
 // /etc/uci-defaults runs in lexical order and the vendor ships gl-cloud and
-// 99-detect-kmwan-config, which both sort after 99-netinv. Measured on the lab unit after a
-// factory reset: 99-netinv set enable=0 and the vendor script put it back to 1.
+// 99-detect-kmwan-config, which both sort after 99-netinv. Measured after a factory reset:
+// 99-netinv set enable=0 and the vendor script put it back to 1.
+//
+// But the two disables are NOT equally safe, and getting that wrong cost a reset unit its WAN:
+// kmwan supervises the cellular uplink on a fresh boot, so disabling it before ensure_wan leaves
+// the router with no WAN and no phone-home at all. gl-cloud has no such dependency.
 {
-  ok(/netinv_disable_vendor_services\(\)/.test(s), 'the fetch service re-asserts the vendor disables');
-  ok(/^netinv_disable_vendor_services$/m.test(s), 'and actually calls it');
-  ok(/multi-wan re-enabled by an earlier script/.test(s), 'kmwan is re-disabled too');
-  ok(/vendor cloud re-enabled by an earlier script/.test(s), 'and gl-cloud, with a log line saying why');
-  const callAt = s.search(/^netinv_disable_vendor_services$/m);
+  ok(/netinv_disable_cloud\(\)/.test(s), 'gl-cloud is re-asserted by the service');
+  ok(/netinv_disable_multiwan\(\)/.test(s), 'and so is multi-wan');
+  ok(/^netinv_disable_cloud$/m.test(s), 'the cloud disable is called');
+  ok(/vendor cloud re-enabled by an earlier script/.test(s), 'with a log line saying why');
+
+  const cloudAt = s.search(/^netinv_disable_cloud$/m);
+  const wanAt = s.search(/^ensure_wan \|\|/m);
+  const kmwanAt = s.search(/^netinv_disable_multiwan$/m);
   const doneAt = s.indexOf('[ -f /etc/netinv/done ] && exit 0');
-  ok(callAt > 0 && doneAt > 0 && callAt < doneAt, 'and before the done-marker guard, so it applies even when provisioning already finished');
+  ok(cloudAt > 0 && doneAt > 0 && cloudAt < doneAt, 'cloud is disabled before the done-marker guard, so it applies on every boot');
+  ok(wanAt > 0 && kmwanAt > wanAt, 'multi-wan is disabled ONLY after the WAN is up — disabling it first leaves a reset unit with no uplink');
 }
 
 // A single quote in a value must not break out of the shell string.
