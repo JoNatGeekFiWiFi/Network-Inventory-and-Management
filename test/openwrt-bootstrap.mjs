@@ -104,6 +104,30 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
     'the old exit-on-first-failure path is gone');
 }
 
+// The refusal log must keep its escape sequences INTACT. Written carelessly, `tr -d '\r\n'` ends
+// up containing a real newline inside the quotes, which silently breaks the log line — and the
+// bootstrap still passes `sh -n` on some builds, so only an explicit assertion catches it.
+{
+  const trLine = s.split('\n').find(l => l.includes('platform refused'));
+  ok(!!trLine, 'the refusal is logged');
+  ok(trLine && !/tr -d '[^']*$/.test(trLine.split('tr -d ')[1] || ''), 'the tr argument has no raw newline in it');
+  ok(trLine && trLine.includes("'\\r\\n'"), 'and the escapes survived into the generated script');
+}
+
+// ---- vendor defaults sort AFTER ours, so the disable must be re-asserted later -----------------
+// /etc/uci-defaults runs in lexical order and the vendor ships gl-cloud and
+// 99-detect-kmwan-config, which both sort after 99-netinv. Measured on the lab unit after a
+// factory reset: 99-netinv set enable=0 and the vendor script put it back to 1.
+{
+  ok(/netinv_disable_vendor_services\(\)/.test(s), 'the fetch service re-asserts the vendor disables');
+  ok(/^netinv_disable_vendor_services$/m.test(s), 'and actually calls it');
+  ok(/multi-wan re-enabled by an earlier script/.test(s), 'kmwan is re-disabled too');
+  ok(/vendor cloud re-enabled by an earlier script/.test(s), 'and gl-cloud, with a log line saying why');
+  const callAt = s.search(/^netinv_disable_vendor_services$/m);
+  const doneAt = s.indexOf('[ -f /etc/netinv/done ] && exit 0');
+  ok(callAt > 0 && doneAt > 0 && callAt < doneAt, 'and before the done-marker guard, so it applies even when provisioning already finished');
+}
+
 // A single quote in a value must not break out of the shell string.
 const quoted = bootstrapScript({ baseUrl: "https://a.test/it's", token: 't' });
 ok(quoted.includes("it'\\''s"), 'escapes quotes in values');
