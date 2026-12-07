@@ -104,6 +104,16 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
     'the old exit-on-first-failure path is gone');
 }
 
+// The refusal log must keep its escape sequences INTACT. Written carelessly, `tr -d '\r\n'` ends
+// up containing a real newline inside the quotes, which silently breaks the log line — and the
+// bootstrap still passes `sh -n` on some builds, so only an explicit assertion catches it.
+{
+  const trLine = s.split('\n').find(l => l.includes('platform refused'));
+  ok(!!trLine, 'the refusal is logged');
+  ok(trLine && !/tr -d '[^']*$/.test(trLine.split('tr -d ')[1] || ''), 'the tr argument has no raw newline in it');
+  ok(trLine && trLine.includes("'\\r\\n'"), 'and the escapes survived into the generated script');
+}
+
 // A single quote in a value must not break out of the shell string.
 const quoted = bootstrapScript({ baseUrl: "https://a.test/it's", token: 't' });
 ok(quoted.includes("it'\\''s"), 'escapes quotes in values');
