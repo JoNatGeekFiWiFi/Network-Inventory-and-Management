@@ -5,6 +5,7 @@
 // re-creating the WAN — takes the site offline.
 
 import { buildOpenWrt, buildForDevice } from '../lib/defaultconfig/index.js';
+import { configurationScript } from '../lib/defaultconfig/openwrt.js';
 import { checkOpenWrtScript } from '../lib/defaultconfig/safety.js';
 
 let pass = 0, fail = 0;
@@ -119,6 +120,27 @@ const SETTINGS = {
 {
   const s = buildOpenWrt({ ...SPARK, serial: '' }, MODEL, SETTINGS).configuration.text;
   ok(/machine-id/.test(s), 'with no serial it falls back to machine-id rather than acking with nothing');
+}
+
+// ---- cellular-only units: every Ethernet port belongs on the LAN ------------------------------
+// There is no wired WAN on these units, so a port left as "WAN" is a socket that gives a
+// technician nothing. `settings.lanPorts` moves them into the bridge and disables a WAN bound to
+// them; unset leaves the vendor layout untouched.
+{
+  const build = (extra) => configurationScript({
+    device: { name: 'lab', admin_password: 'x', factory_wifi_ssid: '', factory_wifi_password: '' },
+    plan: { bridge: 'br-lan' },
+    settings: { lanAddress: '192.168.8.1/24', dnsServers: '1.1.1.1,8.8.8.8', ...extra },
+    overlay: null
+  });
+  const withPorts = build({ lanPorts: 'eth0,eth1' });
+  ok(/add_list network\.@device\[0\]\.ports='eth0'/.test(withPorts), 'eth0 is bridged into the LAN');
+  ok(/add_list network\.@device\[0\]\.ports='eth1'/.test(withPorts), 'eth1 is bridged into the LAN');
+  ok(/uci set network\.wan\.proto='none'/.test(withPorts), 'a WAN bound to one of those ports is disabled, so the socket is not left on a dead uplink');
+  ok(/\[ -e \/sys\/class\/net\/eth0 \]/.test(withPorts), 'guarded on the port existing');
+  const plain = build({});
+  ok(!/add_list network\.@device\[0\]\.ports/.test(plain), 'unset leaves the vendor port layout alone');
+  ok(!/network\.wan\.proto='none'/.test(plain), 'and does not disable the WAN interface');
 }
 
 console.log(`RESULT: ${pass} passed, ${fail} failed`);

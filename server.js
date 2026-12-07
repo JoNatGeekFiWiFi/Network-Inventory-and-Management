@@ -571,6 +571,7 @@ app.get('/api/settings', requireNoc, (req, res) => {
     prov_dns_suggested: (() => { try { return fleetLanDefaults().dnsServers; } catch { return null; } })(),
     allow_auto_enroll: getSetting('allow_auto_enroll') === '1',
     prov_wifi_ssid: getSetting('prov_wifi_ssid') || '',
+    prov_lan_ports: getSetting('prov_lan_ports') || '',
     smtp_host: getSetting('smtp_host') || '',
     smtp_port: getSetting('smtp_port') || '',
     smtp_secure: getSetting('smtp_secure') === '1',
@@ -633,7 +634,7 @@ app.put('/api/settings', requireNoc, (req, res) => {
     setSetting('time_zone', tz);
     setBusinessTimeZone(tz);
   }
-  for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at', 'prov_lan_address', 'prov_dns_servers']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
+  for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at', 'prov_lan_address', 'prov_dns_servers', 'prov_lan_ports']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
   if (b.backup_enable_ssh !== undefined) setSetting('backup_enable_ssh', b.backup_enable_ssh ? '1' : '0');
   if (b.gnss_enable_on_boot !== undefined) setSetting('gnss_enable_on_boot', b.gnss_enable_on_boot ? '1' : '0');
   for (const k of ['invoice_terms', 'recurring_invoice_terms']) if (b[k] !== undefined) setSetting(k, String(b[k])); // multi-line, don't trim internal formatting

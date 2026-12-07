@@ -3129,6 +3129,9 @@ async function renderSettings() {
     <div class="card" style="padding:16px" id="prov">
       <h2 style="margin-bottom:12px"><i class="ti ti-rocket"></i> Zero-touch provisioning</h2>
       ${field('Public server URL', 'public_base_url', s.public_base_url, { mono: true, ph: 'https://management.geekitek.com' })}
+      <div class="grid2">${field('LAN address', 'prov_lan_address', s.prov_lan_address, { mono: true, ph: '192.168.8.1/24 — blank = work it out per device' })}${field('DNS servers for clients', 'prov_dns_servers', s.prov_dns_servers, { mono: true, ph: '1.1.1.1,8.8.8.8' })}</div>
+      ${field('Ethernet ports on the LAN', 'prov_lan_ports', s.prov_lan_ports, { mono: true, ph: 'eth0,eth1 — cellular-only units have no wired WAN' })}
+      <div class="help">On a cellular-only unit every Ethernet port belongs on the LAN, so a technician plugging into any socket gets a DHCP lease. Leave blank to keep the vendor's port layout.</div>
       <div class="fld"><label class="fl">Provision token</label>
         <input value="${s.has_provision_token ? '•••••••• (set)' : '(generated on save)'}" readonly style="font-family:var(--mono);background:var(--surface2)"/>
         <div class="help">Shared secret embedded in the phone-home/enroll scripts. Routers present it (with their serial) to enroll and fetch their config.</div></div>
