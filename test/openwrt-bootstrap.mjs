@@ -28,8 +28,16 @@ ok(s.includes('/etc/init.d/netinv-provision'), 'installs a procd service');
 ok(s.endsWith('exit 0\n'), 'exits 0 so uci-defaults consumes it');
 
 // ---- the reset-survival properties ---------------------------------------------------------------
-ok(!/procd_set_param respawn/.test(s),
-  'no respawn: procd would restart the instance past the done-check and re-apply every minute');
+// The PROVISIONING service must never respawn: procd would restart it past the done-check and
+// re-apply the whole configuration every minute, forever. The WATCH service in the same bootstrap
+// is the opposite — it is meant to run perpetually and must respawn if it dies, because a watchdog
+// that dies quietly is exactly the failure it exists to prevent. So this asserts per-service.
+const provSvc = (s.match(/cat > "\$SERVICE"[\s\S]*?\nNETINV_SERVICE/) || [''])[0];
+const watchSvc = (s.match(/cat > "\$WATCH"[\s\S]*?\nNETINV_WATCH_SERVICE/) || [''])[0];
+ok(provSvc && !/procd_set_param respawn/.test(provSvc),
+  'the provisioning service has no respawn — procd would restart it past the done-check and re-apply every minute');
+ok(watchSvc && /procd_set_param respawn/.test(watchSvc),
+  'the watch service DOES respawn — a watchdog that dies quietly is the failure it prevents');
 // The done-marker alone is no longer sufficient. Measured on the lab unit: stage 2 applied, its
 // own WAN check failed seconds later, it rolled back and deleted the management overlay — while
 // the bootstrap still wrote the done-file. The unit then had working internet, no management path,
@@ -156,6 +164,40 @@ let syntaxOk = true;
 try { execFileSync('sh', ['-n', file], { stdio: 'pipe' }); } catch { syntaxOk = false; }
 ok(syntaxOk, 'passes `sh -n`');
 
-// The runner parses this exact prefix; without it the suite counts as "did not report a result".
-console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
+
+// ---- the tunnel must actually HANDSHAKE, not merely exist -------------------------------------
+// Measured on the lab unit 2026-12-08: after a reset, wg_mgmt was created, addressed, and reported
+// `up` by netifd — while its peer had no resolved endpoint and never handshook. Stage 2 checked
+// `ip link show`, called that verified, and the unit sat with working internet and no management
+// path for 20+ minutes until a power cycle. An existing interface is not a working tunnel.
+{
+  const stage2 = (await import('../lib/defaultconfig/openwrt.js')).configurationScript({
+    device: { name: 't', serial: 'GL-TEST123456', admin_password: 'x' },
+    plan: { bridge: 'br-lan' },
+    settings: { lanAddress: '192.168.8.1/24', publicBaseUrl: 'https://x', provisionToken: 't', wgSubnet: '10.147.21.0/24' },
+    overlay: { kind: 'wireguard', privateKey: 'k=', address: '10.147.21.2/24', peerPublicKey: 'p=', endpointHost: 'h' }
+  });
+  ok(/netinv_wait_handshake/.test(stage2), 'stage 2 checks for a HANDSHAKE, not just an interface');
+  ok(/latest-handshakes/.test(stage2), 'by asking WireGuard for the real handshake time');
+  ok(/netinv_hs/.test(stage2) && /return 0/.test(stage2), 'and treating only a real handshake as success');
+  ok(!/netinv_ok=0/.test((stage2.match(/elif ! netinv_wait_handshake[\s\S]{0,200}/) || [''])[0]),
+     'a missing handshake is NOT fatal — rolling back would delete the very interface needed to recover');
+}
+
+// ---- the watch service -------------------------------------------------------------------------
+{
+  ok(watchSvc, 'a management-tunnel watch service is installed');
+  ok(/START=95/.test(watchSvc), 'it starts after networking');
+  ok(/wgwatch\.sh/.test(s), 'it runs a dedicated watchdog script');
+  ok(/netinv-wgwatch enable/.test(s), 'and is enabled at boot, so a reset restores it');
+  // It must only act on a STALE handshake, never on a healthy one.
+  ok(/IDLE_LIMIT=180/.test(s) && /age" -gt "\$IDLE_LIMIT/.test(s),
+     'it acts only when the handshake is already stale, so it cannot disturb a working tunnel');
+  // Re-pointing the peer is preferred to cycling the interface: the interface is our only way in.
+  ok(/resolveip/.test(s), 'it re-resolves the endpoint hostname');
+  ok(/wg set "\$IF" peer "\$peer" endpoint/.test(s), 'and re-points the peer at the resolved address');
+  ok(/CYCLE_AFTER=5/.test(s), 'cycling the interface is a last resort, not the first move');
+}
+
+console.log('\nRESULT:', pass, 'passed,', fail, 'failed');
 process.exit(fail ? 1 : 0);
