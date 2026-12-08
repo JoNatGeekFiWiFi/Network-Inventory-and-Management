@@ -67,6 +67,8 @@ import registerLocate from './domains/locate.js';
 import registerImportWizard from './domains/importwiz.js';
 import registerMobile from './domains/mobile.js';
 import registerWireguard from './domains/wireguard.js';
+// One-command onboarding. Registered after WireGuard so the hub helpers it relies on exist.
+import registerOnboard from './domains/onboard.js';
 import registerDocuments from './domains/documents.js';
 import registerMail from './domains/mail.js';
 import registerVendors from './domains/vendors.js';
@@ -2379,6 +2381,7 @@ registerLocate(app, ctx);
 registerImportWizard(app, ctx);
 registerMobile(app, ctx);
 registerWireguard(app, ctx);
+registerOnboard(app, ctx);
 registerSupport(app, ctx);   // messaging helpers first: billing has no dependency, but portal/pubBase are shared
 registerBilling(app, ctx);
 // After support: documents deliver signing links over ctx.deliverOnChannel and ctx.pubBase, both of

@@ -1,0 +1,85 @@
+#!/bin/sh
+# Build a netinv XE3000 firmware image: vendor base + our ROM bootstrap.
+#
+# The bootstrap lands in /etc/uci-defaults/99-netinv inside the ROM squashfs, so a factory reset
+# makes it reappear and re-run. It carries no credentials; everything secret is fetched over HTTPS
+# at first boot.
+#
+# Run on the hub (it has unsquashfs/mksquashfs). Produces /mnt/netinv-data/firmware/netinv-<tag>.bin
+# and prints the sha256 to publish with it.
+#
+# Usage: build-image.sh <tag> [bootstrap-file]
+#   tag              e.g. v6
+#   bootstrap-file   defaults to /opt/netinv/build/99-netinv (generated from the served code)
+set -e
+
+TAG="${1:?usage: build-image.sh <tag> [bootstrap-file]}"
+BS="${2:-/opt/netinv/build/99-netinv}"
+BASE="${BASE_IMAGE:-/mnt/netinv-data/firmware/_base/vendor-xe3000.bin}"
+OUTDIR=/mnt/netinv-data/firmware
+WORK=/tmp/imgbuild-$TAG
+
+[ -f "$BASE" ] || { echo "FATAL: base image not found: $BASE"; exit 1; }
+[ -f "$BS" ]   || { echo "FATAL: bootstrap not found: $BS"; exit 1; }
+
+# The bootstrap must be a clean shell script: it is sourced by busybox, and a syntax error there
+# is a router that never takes its configuration.
+sh -n "$BS" || { echo "FATAL: bootstrap fails sh -n"; exit 1; }
+# Guard the one change that caused a fleet-wide outage: kmwan supervises the cellular uplink.
+if grep -qE "kmwan\.global\.enable='?0'?|/etc/init\.d/kmwan (stop|disable)" "$BS"; then
+  echo "FATAL: bootstrap disables kmwan — that kills the cellular uplink minutes after boot"; exit 1
+fi
+
+rm -rf "$WORK"; mkdir -p "$WORK"
+cd "$WORK"
+
+echo "[1/6] unpacking base image"
+tar -xf "$BASE"
+ROOT=sysupgrade-glinet_gl-xe3000/root
+unsquashfs -q -d rootfs "$ROOT" >/dev/null
+
+echo "[2/6] installing bootstrap"
+BEFORE=$(unsquashfs -l "$ROOT" 2>/dev/null | grep -c . || true)
+mkdir -p rootfs/etc/netinv
+# When building on a base that already carries a bootstrap (e.g. the previous release), this is a
+# replace rather than an add, so the entry count stays the same. Both are valid; the check below
+# verifies the CONTENT, which is what actually matters.
+HAD_BS=0
+[ -f rootfs/etc/uci-defaults/99-netinv ] && HAD_BS=1
+cp "$BS" rootfs/etc/uci-defaults/99-netinv
+chmod 755 rootfs/etc/uci-defaults/99-netinv
+
+echo "[3/6] repacking squashfs (xz, 256K blocks — must match the vendor)"
+mksquashfs rootfs newroot -comp xz -b 262144 -noappend -no-progress -quiet
+
+echo "[4/6] rebuilding the tar with the vendor's member names"
+mkdir -p out/sysupgrade-glinet_gl-xe3000
+cp sysupgrade-glinet_gl-xe3000/CONTROL sysupgrade-glinet_gl-xe3000/kernel out/sysupgrade-glinet_gl-xe3000/
+cp newroot out/sysupgrade-glinet_gl-xe3000/root
+( cd out && tar --format=gnu --owner=0 --group=0 --sort=name -cf "$OUTDIR/netinv-$TAG.bin" sysupgrade-glinet_gl-xe3000 )
+
+echo "[5/6] verifying the injected file survived packaging"
+tar -xOf "$OUTDIR/netinv-$TAG.bin" sysupgrade-glinet_gl-xe3000/root > /tmp/vroot-$TAG
+unsquashfs -l /tmp/vroot-$TAG 2>/dev/null | grep -q "etc/uci-defaults/99-netinv" \
+  || { echo "FATAL: 99-netinv missing from the packaged image"; exit 1; }
+# It must be byte-identical to what we generated, not a stale copy from the base.
+unsquashfs -q -f -d /tmp/vchk-$TAG /tmp/vroot-$TAG "etc/uci-defaults/99-netinv" >/dev/null 2>&1
+cmp -s "/tmp/vchk-$TAG/etc/uci-defaults/99-netinv" "$BS" \
+  || { echo "FATAL: packaged bootstrap differs from the one generated"; exit 1; }
+AFTER=$(unsquashfs -l /tmp/vroot-$TAG 2>/dev/null | grep -c . || true)
+
+echo "[6/6] done"
+SIZE=$(stat -c %s "$OUTDIR/netinv-$TAG.bin")
+SHA=$(sha256sum "$OUTDIR/netinv-$TAG.bin" | awk '{print $1}')
+echo "image:  $OUTDIR/netinv-$TAG.bin"
+echo "bytes:  $SIZE"
+echo "sha256: $SHA"
+echo "entries: $BEFORE -> $AFTER (expect +1 for a new bootstrap, +0 when replacing)"
+if [ "$HAD_BS" = "1" ] && [ "$BEFORE" != "$AFTER" ]; then
+  echo "FATAL: base already had a bootstrap but the entry count changed"; exit 1
+fi
+if [ "$HAD_BS" = "0" ] && [ "$AFTER" != "$((BEFORE + 1))" ]; then
+  echo "FATAL: expected exactly one new entry, got $BEFORE -> $AFTER"; exit 1
+fi
+echo "bootstrap sha256: $(sha256sum "$BS" | awk '{print $1}')"
+rm -f /tmp/vroot-$TAG; rm -rf /tmp/vchk-$TAG
