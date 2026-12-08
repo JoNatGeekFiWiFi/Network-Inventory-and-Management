@@ -1,0 +1,244 @@
+// One-command onboarding: a router told to run one line joins the inventory, gets a WireGuard
+// overlay, and is provisioned — with an email either way.
+//
+// The point of this file is the SHAPE of the operation, not the shell one-liner on the router.
+// A technician will run this on a unit at a customer's site, so the thing that must never happen
+// is "the platform reported success and the router is not reachable". Every step therefore either
+// proves itself or the whole run is reported as failed. A partial success that looks like success
+// is worse than a clean failure, because nobody goes back to check.
+//
+// Deliberately NOT here: pushing firmware. system.sysupgrade exists on these units and is
+// unwired on purpose (lib/drivers/index.js explains why: a firmware push that fails at a
+// customer's house is not recoverable remotely). Re-imaging happens out of band; this endpoint
+// reports which image a unit should be on so a mismatch is visible rather than silent.
+import { wgKeypair } from '../wg.js';
+import express from 'express';
+import { readFileSync } from 'node:fs';
+import { nextFreeAddress, hubAddress, contains } from '../lib/ipam.js';
+import { createHub } from '../lib/wghub.js';
+
+/**
+ * Everything that should exist as a peer on the hub.
+ *
+ * This duplicates the list in domains/wireguard.js on purpose: ctx.wgDesiredPeers is not part of
+ * the ctx contract, and importing a domain from a domain would let one file's registration order
+ * change another's behaviour. If the two lists ever disagree, the hub sync reports the diff and
+ * this one is corrected — which is a better failure than a silent divergence at runtime.
+ */
+function desiredPeers(db) {
+  const devices = db.prepare(`SELECT id, name, wg_public_key, mgmt_address FROM devices
+      WHERE mgmt_overlay='WireGuard' AND wg_public_key IS NOT NULL AND wg_public_key <> ''
+        AND mgmt_address IS NOT NULL AND mgmt_address <> ''`).all()
+    .map(d => ({ name: d.name, publicKey: d.wg_public_key, allowedIps: `${d.mgmt_address}/32`, keepalive: 25 }));
+  let peers = [];
+  try {
+    peers = db.prepare(`SELECT name, public_key, allowed_ips FROM wg_peers
+        WHERE public_key IS NOT NULL AND public_key <> ''`).all()
+      .map(p => ({ name: p.name, publicKey: p.public_key, allowedIps: p.allowed_ips || '', keepalive: 25 }));
+  } catch { /* table absent on an old schema: devices alone are still a valid set */ }
+  return [...devices, ...peers].filter(p => p.allowedIps);
+}
+
+function takenAddresses(db, { exceptDeviceId = null } = {}) {
+  const out = [];
+  for (const r of db.prepare(`SELECT mgmt_address FROM devices
+      WHERE mgmt_address IS NOT NULL AND mgmt_address <> '' AND id IS NOT ?`).all(exceptDeviceId)) {
+    out.push(String(r.mgmt_address).split('/')[0]);
+  }
+  try {
+    for (const r of db.prepare("SELECT allowed_ips FROM wg_peers WHERE allowed_ips IS NOT NULL AND allowed_ips <> ''").all()) {
+      for (const part of String(r.allowed_ips).split(',')) {
+        const a = part.trim().split('/')[0];
+        if (a) out.push(a);
+      }
+    }
+  } catch { /* see above */ }
+  return out;
+}
+
+export default function registerOnboard(app, ctx) {
+  const { db, audit, getSetting, requireNoc, mailSafe } = ctx;
+
+  const nowIso = () => new Date().toISOString();
+
+  /**
+   * Token auth for the router side, mirroring provAuth in domains/network.js.
+   *
+   * A unit at a customer's site has the provision token baked into its ROM bootstrap; it does not
+   * have a staff session and it should never be given one. Duplicating the check here (rather than
+   * importing it) keeps the two domains independent; both read the same setting and node table, so
+   * they cannot drift in what they accept.
+   */
+  function provAuth(req) {
+    const t = req.query.token || (req.body && req.body.token);
+    if (!t) return null;
+    const global = getSetting('provision_token');
+    if (global && t === global) return { kind: 'global' };
+    try {
+      const node = db.prepare('SELECT * FROM prov_nodes WHERE token=?').get(t);
+      if (node) return { kind: 'node', node };
+    } catch { /* table absent: global token only */ }
+    return null;
+  }
+
+  /** Who gets told. Pooled rather than one email per unit: a bench of twenty is not twenty emails. */
+  function notifyAddress() {
+    return getSetting('onboard_notify_email') || getSetting('mail_from') || '';
+  }
+
+  function sendResult({ ok, device, serial, steps, address, detail }) {
+    const to = notifyAddress();
+    const subject = ok
+      ? `[netinv] Provisioned: ${device ? device.name : serial}`
+      : `[netinv] FAILED to provision: ${device ? device.name : serial}`;
+    const lines = [
+      ok
+        ? `Provisioning finished for ${device ? device.name : serial}.`
+        : `Provisioning FAILED for ${device ? device.name : serial}. This unit needs attention.`,
+      '',
+      `serial:   ${serial}`,
+      device ? `device:   ${device.name} (#${device.id})` : null,
+      address ? `overlay:  ${address}` : null,
+      detail ? `detail:   ${detail}` : null,
+      '',
+      'Steps:',
+      ...steps.map(s => `  [${s.ok ? 'ok' : 'FAIL'}] ${s.step}${s.detail ? ' — ' + s.detail : ''}`),
+      '',
+      'Reported at ' + nowIso()
+    ].filter(Boolean);
+    if (to) mailSafe({ to, subject, text: lines.join('\n') });
+    return { to, subject };
+  }
+
+  /**
+   * POST /api/onboard  { serial, model?, mac?, name? }   — staff, session-authenticated
+   * POST /provision/onboard?token=...                     — the router itself, token-authenticated
+   *
+   * One implementation, two doors. The router-side door is what makes the one-liner possible: a
+   * technician runs a single command on the unit and the platform does the rest. Same steps, same
+   * email, same proof.
+   *
+   * Idempotent by serial: running it twice on the same unit must not create a second device or
+   * burn a second overlay address. A technician re-running the command because the first attempt
+   * timed out is the normal case, not the exception.
+   */
+  const onboardHandler = async (req, res, { viaRouter = false } = {}) => {
+    const b = req.body || {};
+    const serial = String(b.serial || req.query.serial || '').trim();
+    if (!serial) return res.status(400).json({ error: 'serial required' });
+
+    const steps = [];
+    const step = (name, ok, detail) => { steps.push({ step: name, ok: !!ok, detail: detail || '' }); return ok; };
+    // Audit actor: a router action must not look like a person in the log.
+    const actor = viaRouter ? { user: { email: 'router:' + serial } } : req;
+
+    // ---- 1. inventory ---------------------------------------------------------------------
+    let d = db.prepare('SELECT * FROM devices WHERE serial=? COLLATE NOCASE').get(serial);
+    let created = false;
+    if (!d) {
+      const mid = b.model
+        ? (db.prepare("SELECT id FROM device_models WHERE model=? COLLATE NOCASE OR (manufacturer||' '||model)=? COLLATE NOCASE").get(b.model, b.model) || {}).id || null
+        : null;
+      const name = String(b.name || b.model || 'Router ' + serial);
+      const info = db.prepare(`INSERT INTO devices (name, model_id, serial, mac, status, management_mode, online, enroll_pending, enrolled_at)
+        VALUES (?,?,?,?,?,?,0,1,datetime('now'))`).run(name, mid, serial, b.mac || null, 'In stock', 'platform');
+      d = db.prepare('SELECT * FROM devices WHERE id=?').get(info.lastInsertRowid);
+      created = true;
+      audit(actor, 'create', 'device#' + d.id, `${serial} via onboard`);
+      step('added to inventory', true, `device#${d.id} ${d.name}`);
+    } else {
+      if (d.archived_at) {
+        step('added to inventory', false, 'device is archived');
+        const r = sendResult({ ok: false, device: d, serial, steps, detail: 'archived device' });
+        return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'device is archived' });
+      }
+      step('already in inventory', true, `device#${d.id} ${d.name}`);
+    }
+
+    // ---- 2. overlay address + keys ---------------------------------------------------------
+    const subnet = getSetting('wg_subnet');
+    if (!subnet) {
+      step('assign WireGuard address', false, 'WireGuard subnet not planned in Settings');
+      const r = sendResult({ ok: false, device: d, serial, steps, detail: 'no WireGuard subnet' });
+      return res.status(400).json({ ok: false, steps, emailed: r.to, error: 'WireGuard subnet not planned' });
+    }
+    let pub = d.wg_public_key, priv = d.wg_private_key, addr = d.mgmt_address;
+    const keep = addr && d.mgmt_overlay === 'WireGuard' && contains(subnet, `${addr}/32`);
+    if (!keep || !pub || !priv) {
+      if (!pub || !priv) { const kp = wgKeypair(); pub = kp.publicKey; priv = kp.privateKey; }
+      const reserved = [...takenAddresses(db, { exceptDeviceId: d.id }), hubAddress(subnet)];
+      if (keep && reserved.includes(addr)) {
+        step('assign WireGuard address', false, `address ${addr} is already held by another peer`);
+        const r = sendResult({ ok: false, device: d, serial, steps, detail: 'address conflict' });
+        return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'address conflict' });
+      }
+      if (!keep) addr = nextFreeAddress(subnet, reserved);
+      if (!addr) {
+        step('assign WireGuard address', false, `no free address in ${subnet}`);
+        const r = sendResult({ ok: false, device: d, serial, steps, detail: 'subnet exhausted' });
+        return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'no free address' });
+      }
+      db.prepare(`UPDATE devices SET wg_public_key=?, wg_private_key=?, mgmt_overlay=?, mgmt_address=?, prev_mgmt_address=? WHERE id=?`)
+        .run(pub, priv, 'WireGuard', addr, d.mgmt_overlay === 'WireGuard' ? d.prev_mgmt_address : (d.mgmt_address || d.prev_mgmt_address), d.id);
+      audit(actor, 'edit', 'device#' + d.id, `WireGuard ${addr} via onboard`);
+    }
+    d = db.prepare('SELECT * FROM devices WHERE id=?').get(d.id);
+    step('assign WireGuard address', true, addr);
+
+    // ---- 3. hub ----------------------------------------------------------------------------
+    // A key and an address that exist only in the database are a device the hub has never heard
+    // of. This is the step that makes the overlay real, so it is reported on its own.
+    let hubOk = false, hubDetail = '';
+    try {
+      const sync = await createHub({ iface: getSetting('wg_iface') || 'wg0' }).sync(desiredPeers(db));
+      hubOk = !!(sync && (sync.ok !== false));
+      hubDetail = hubOk ? 'peer present on hub' : JSON.stringify(sync).slice(0, 200);
+    } catch (e) { hubDetail = e.message; }
+    step('add to hub', hubOk, hubDetail);
+
+    // ---- 4. what the unit should be running ------------------------------------------------
+    // Reported, not performed. See the header: firmware push is out of band by design.
+    const wantImage = getSetting('fleet_image_tag') || '';
+    step('image target', true, wantImage ? `unit should run ${wantImage}` : 'no fleet image tag set');
+
+    const ok = steps.every(s => s.ok);
+    const r = sendResult({ ok, device: d, serial, steps, address: addr, detail: created ? 'new enrollment' : 're-run' });
+
+    res.status(ok ? 200 : 502).json({
+      ok, device: { id: d.id, name: d.name, serial: d.serial }, address: addr,
+      next: ok
+        ? 'Unit will fetch its configuration on next boot (or when /etc/netinv/fetch.sh runs). Watch for the ack in the provision log.'
+        : 'Not provisioned. See steps.',
+      steps, emailed_to: r.to
+    });
+  };
+
+  app.post('/api/onboard', requireNoc, (req, res) => onboardHandler(req, res));
+
+  /**
+   * GET /provision/enroll.sh — the one-liner itself, with the token substituted.
+   *
+   * Serving the script rather than asking a technician to paste 60 lines is the whole point: the
+   * command is short enough to type and identical on every unit. The token arrives in the query
+   * string and is substituted into the body, so the fetch and the enroll both carry it.
+   */
+  app.get('/provision/enroll.sh', (req, res) => {
+    if (!provAuth(req)) return res.status(403).type('text/plain').send('# forbidden');
+    let body;
+    try {
+      body = readFileSync(new URL('../scripts/netinv-enroll.sh', import.meta.url), 'utf8');
+    } catch (e) {
+      return res.status(500).type('text/plain').send('# enroll script unavailable: ' + e.message);
+    }
+    const token = String(req.query.token || '');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(body.replace('__TOKEN__', token));
+  });
+
+  // The router-side door. urlencoded because the unit posts a shell-built body, not JSON.
+  app.all('/provision/onboard', express.urlencoded({ extended: false }), (req, res) => {
+    if (!provAuth(req)) return res.status(403).json({ error: 'forbidden' });
+    onboardHandler(req, res, { viaRouter: true });
+  });
+}
