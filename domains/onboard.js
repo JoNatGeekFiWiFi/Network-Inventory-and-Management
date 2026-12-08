@@ -59,6 +59,28 @@ function takenAddresses(db, { exceptDeviceId = null } = {}) {
 export default function registerOnboard(app, ctx) {
   const { db, audit, getSetting, requireNoc, mailSafe } = ctx;
 
+  /**
+   * Send the result notice.
+   *
+   * Uses ctx.sendMailBest when it exists (Gmail service account, with SMTP as fallback) rather
+   * than ctx.mailSafe (SMTP only). On this deployment SMTP is not configured, so mailSafe silently
+   * returns false and an operator gets NO notification at all — measured: the first live run of
+   * this endpoint reported emailed_to:"". A notification path that quietly does nothing is worse
+   * than none, because nobody knows to look.
+   *
+   * sendMailBest is attached by domains/mail.js, which is registered AFTER this one, so it is read
+   * at call time rather than captured here.
+   */
+  async function sendNotice({ to, subject, text }) {
+    const viaBest = ctx.sendMailBest;
+    if (typeof viaBest === 'function') {
+      const r = await viaBest({ to, subject, text, purpose: 'internal' }).catch(e => ({ ok: false, error: e.message }));
+      return { to, subject, ok: !!(r && r.ok), via: r && r.via, error: r && r.error };
+    }
+    mailSafe({ to, subject, text });
+    return { to, subject, ok: true, via: 'smtp' };
+  }
+
   const nowIso = () => new Date().toISOString();
 
   /**
@@ -86,7 +108,9 @@ export default function registerOnboard(app, ctx) {
     return getSetting('onboard_notify_email') || getSetting('mail_from') || '';
   }
 
-  function sendResult({ ok, device, serial, steps, address, detail }) {
+  let notice = { to: '', subject: '', ok: false };
+
+  async function sendResult({ ok, device, serial, steps, address, detail }) {
     const to = notifyAddress();
     const subject = ok
       ? `[netinv] Provisioned: ${device ? device.name : serial}`
@@ -106,8 +130,8 @@ export default function registerOnboard(app, ctx) {
       '',
       'Reported at ' + nowIso()
     ].filter(Boolean);
-    if (to) mailSafe({ to, subject, text: lines.join('\n') });
-    return { to, subject };
+    if (to) notice = await sendNotice({ to, subject, text: lines.join('\n') });
+    return notice;
   }
 
   /**
@@ -149,7 +173,7 @@ export default function registerOnboard(app, ctx) {
     } else {
       if (d.archived_at) {
         step('added to inventory', false, 'device is archived');
-        const r = sendResult({ ok: false, device: d, serial, steps, detail: 'archived device' });
+        const r = await sendResult({ ok: false, device: d, serial, steps, detail: 'archived device' });
         return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'device is archived' });
       }
       step('already in inventory', true, `device#${d.id} ${d.name}`);
@@ -159,7 +183,7 @@ export default function registerOnboard(app, ctx) {
     const subnet = getSetting('wg_subnet');
     if (!subnet) {
       step('assign WireGuard address', false, 'WireGuard subnet not planned in Settings');
-      const r = sendResult({ ok: false, device: d, serial, steps, detail: 'no WireGuard subnet' });
+      const r = await sendResult({ ok: false, device: d, serial, steps, detail: 'no WireGuard subnet' });
       return res.status(400).json({ ok: false, steps, emailed: r.to, error: 'WireGuard subnet not planned' });
     }
     let pub = d.wg_public_key, priv = d.wg_private_key, addr = d.mgmt_address;
@@ -169,13 +193,13 @@ export default function registerOnboard(app, ctx) {
       const reserved = [...takenAddresses(db, { exceptDeviceId: d.id }), hubAddress(subnet)];
       if (keep && reserved.includes(addr)) {
         step('assign WireGuard address', false, `address ${addr} is already held by another peer`);
-        const r = sendResult({ ok: false, device: d, serial, steps, detail: 'address conflict' });
+        const r = await sendResult({ ok: false, device: d, serial, steps, detail: 'address conflict' });
         return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'address conflict' });
       }
       if (!keep) addr = nextFreeAddress(subnet, reserved);
       if (!addr) {
         step('assign WireGuard address', false, `no free address in ${subnet}`);
-        const r = sendResult({ ok: false, device: d, serial, steps, detail: 'subnet exhausted' });
+        const r = await sendResult({ ok: false, device: d, serial, steps, detail: 'subnet exhausted' });
         return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'no free address' });
       }
       db.prepare(`UPDATE devices SET wg_public_key=?, wg_private_key=?, mgmt_overlay=?, mgmt_address=?, prev_mgmt_address=? WHERE id=?`)
@@ -202,14 +226,17 @@ export default function registerOnboard(app, ctx) {
     step('image target', true, wantImage ? `unit should run ${wantImage}` : 'no fleet image tag set');
 
     const ok = steps.every(s => s.ok);
-    const r = sendResult({ ok, device: d, serial, steps, address: addr, detail: created ? 'new enrollment' : 're-run' });
+    const r = await sendResult({ ok, device: d, serial, steps, address: addr, detail: created ? 'new enrollment' : 're-run' });
 
     res.status(ok ? 200 : 502).json({
       ok, device: { id: d.id, name: d.name, serial: d.serial }, address: addr,
       next: ok
         ? 'Unit will fetch its configuration on next boot (or when /etc/netinv/fetch.sh runs). Watch for the ack in the provision log.'
         : 'Not provisioned. See steps.',
-      steps, emailed_to: r.to
+      steps, emailed_to: r.to,
+      // Say whether the notice ACTUALLY went. An empty address used to be indistinguishable from
+      // a failed send, so a deployment with no mail transport looked the same as a working one.
+      email_status: r.ok ? ('sent via ' + (r.via || 'smtp')) : (r.to ? 'FAILED: ' + (r.error || 'unknown') : 'no recipient configured')
     });
   };
 
