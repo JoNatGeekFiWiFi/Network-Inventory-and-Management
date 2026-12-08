@@ -30,8 +30,15 @@ ok(s.endsWith('exit 0\n'), 'exits 0 so uci-defaults consumes it');
 // ---- the reset-survival properties ---------------------------------------------------------------
 ok(!/procd_set_param respawn/.test(s),
   'no respawn: procd would restart the instance past the done-check and re-apply every minute');
-ok(s.includes('[ -f /etc/netinv/done ] && return 0'), 'start_service is a no-op once provisioned');
-ok(s.includes('[ -f /etc/netinv/done ] && exit 0'), 'the script also guards itself, for manual restarts');
+// The done-marker alone is no longer sufficient. Measured on the lab unit: stage 2 applied, its
+// own WAN check failed seconds later, it rolled back and deleted the management overlay — while
+// the bootstrap still wrote the done-file. The unit then had working internet, no management path,
+// and a service that refused to try again on any subsequent boot. Skipping now also requires that
+// the overlay the unit is meant to have is actually present.
+ok(/\[ -f \/etc\/netinv\/done \]/.test(s), 'start_service checks the done marker');
+ok(/want-overlay/.test(s), 'and re-checks that the overlay it provisioned still exists');
+ok(/ip link show wg_mgmt/.test(s), 'by testing for the management interface itself');
+ok(/re-provisioning/.test(s), 'and says so in the log when it repairs itself');
 
 // ---- APN rotation ---------------------------------------------------------------------------------
 ok(s.includes('NETINV_APNS='), 'carries an APN list');
@@ -127,7 +134,10 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
   ok(/^netinv_disable_cloud$/m.test(s), 'and the re-assert is actually called');
   ok(/vendor cloud re-enabled by an earlier script/.test(s), 'with a log line saying why');
   const cloudAt = s.search(/^netinv_disable_cloud$/m);
-  const doneAt = s.indexOf('[ -f /etc/netinv/done ] && exit 0');
+  // lastIndexOf, not indexOf: the same done-check text now also appears inside start_service,
+  // which is earlier in the file than the fetch script body. The guard that matters here is the
+  // one in fetch.sh, which runs after this re-assert.
+  const doneAt = s.lastIndexOf('[ -f /etc/netinv/done ]');
   ok(cloudAt > 0 && doneAt > 0 && cloudAt < doneAt, 'before the done-marker guard, so it applies on every boot');
 
   ok(!/uci set kmwan\.global\.enable='0'/.test(s), 'kmwan is NEVER disabled — it is the kernel module keeping the cellular uplink up');

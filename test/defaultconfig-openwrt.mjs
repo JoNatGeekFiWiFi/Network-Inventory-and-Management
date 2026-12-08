@@ -116,10 +116,53 @@ const SETTINGS = {
   ok(!w.bootstrap, 'OpenWrt produces no bootstrap — it is baked into the image, not fetched');
 }
 
-// ---- a device with no old-style serial -------------------------------------------------------
+// ---- the apply-acknowledgement must carry the serial in the path -------------------------------
+// Measured in the hub's nginx log: every ack from a real unit was a 404 with an EMPTY serial
+// (/provision/ack/?token=...). The generator read /tmp/sysinfo/serial, which does not exist on
+// OpenWrt, and fell back to /etc/machine-id, which does not either. So the platform never learned
+// that any reset had succeeded. The serial is now baked in at generation time.
+{
+  const s = buildOpenWrt(SPARK, MODEL, SETTINGS).configuration.text;
+  const ack = (s.match(/wget[^\n]*\/provision\/ack\/([^?"]+)/) || [])[1];
+  ok(ack === SPARK.serial, 'the ack URL carries the real serial in the path', ack);
+  ok(!/machine-id|sysinfo\/serial/.test(s), 'and no longer guesses the serial from a file the unit lacks');
+}
+
+// A device genuinely lacking a serial must not emit a broken ack (empty path segment).
 {
   const s = buildOpenWrt({ ...SPARK, serial: '' }, MODEL, SETTINGS).configuration.text;
-  ok(/machine-id/.test(s), 'with no serial it falls back to machine-id rather than acking with nothing');
+  ok(!/provision\/ack\/(\?|")/.test(s), 'with no serial it emits no ack at all rather than acking with nothing');
+}
+
+// ---- a rollback must not look like success ----------------------------------------------------
+// The bootstrap writes /etc/netinv/done when stage 2 exits 0. Stage 2 used to exit 0 even after its
+// own verify failed and it had restored the snapshot — so a rolled-back unit was marked provisioned
+// and never fetched again. It now exits non-zero, and acked only when it kept the configuration.
+{
+  const s = buildOpenWrt(SPARK, MODEL, SETTINGS).configuration.text;
+  ok(/exit 1\s*$/.test(s.trim()), 'stage 2 exits non-zero when its own checks failed', s.slice(-60));
+  const before = s.slice(0, s.lastIndexOf('exit 0'));
+  ok(before.lastIndexOf('netinv_ack') > before.lastIndexOf('netinv_restore'),
+     'and it only acks on the path where the configuration was kept');
+}
+
+// ---- the WAN check gets a grace period, not a single sample -----------------------------------
+// `network reload` restarts the vendor modem stack; the default route is briefly absent while it
+// re-registers. One sample during that window rolled back a correct config — measured as a single
+// WireGuard handshake followed by permanent silence.
+{
+  const s = buildOpenWrt(SPARK, MODEL, SETTINGS).configuration.text;
+  ok(/netinv_wait_route/.test(s), 'the default-route check retries instead of sampling once');
+  ok(!/^if ! ip route \| grep -q '\^default'/m.test(s), 'and no longer makes a one-shot decision');
+}
+
+// ---- the unit records that it is supposed to have an overlay ----------------------------------
+// The fetch service distinguishes "provisioned and healthy" from "provisioned, then the overlay
+// disappeared" solely by the presence of wg_mgmt. This marker lets it tell a non-overlay device
+// from an overlay device that has lost its tunnel.
+{
+  const s = buildOpenWrt(SPARK, MODEL, SETTINGS).configuration.text;
+  ok(/want-overlay/.test(s), 'stage 2 marks that this unit is meant to carry an overlay');
 }
 
 // ---- cellular-only units: every Ethernet port belongs on the LAN ------------------------------
