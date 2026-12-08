@@ -216,13 +216,16 @@ export default function registerOnboard(app, ctx) {
   app.post('/api/onboard', requireNoc, (req, res) => onboardHandler(req, res));
 
   /**
-   * GET /provision/enroll.sh — the one-liner itself, with the token substituted.
+   * GET /enroll.sh — the one-liner itself, with the token substituted.
    *
-   * Serving the script rather than asking a technician to paste 60 lines is the whole point: the
-   * command is short enough to type and identical on every unit. The token arrives in the query
-   * string and is substituted into the body, so the fetch and the enroll both carry it.
+   * NOT under /provision/: the catch-all `/provision/:serial` route is registered earlier and
+   * matches any single segment, so /provision/enroll.sh was answered by the legacy
+   * restore-by-serial handler with "no device for serial enroll.sh". Measured, not assumed.
+   *
+   * Serving the script rather than asking a technician to paste 50 lines is the whole point: the
+   * command is short enough to type and identical on every unit.
    */
-  app.get('/provision/enroll.sh', (req, res) => {
+  app.get('/enroll.sh', (req, res) => {
     if (!provAuth(req)) return res.status(403).type('text/plain').send('# forbidden');
     let body;
     try {

@@ -12,8 +12,8 @@
 # Usage, pasted into a router shell:
 #   sh /tmp/netinv-enroll.sh
 #
-# Or as a true one-liner, where THIS_HOST/get-token are filled in per deployment:
-#   wget -qO- 'https://management.geekitek.com/provision/enroll.sh?token=TOKEN' | sh
+# Or as a true one-liner, where TOKEN is filled in per deployment:
+#   wget -qO- 'https://management.geekitek.com/enroll.sh?token=TOKEN' | sh
 #
 # Order matters: enroll FIRST (inventory + keys + hub), THEN fetch the configuration. A unit that
 # fetches before it is in inventory gets a 404 and has nothing to retry with.
