@@ -1,6 +1,14 @@
 # Firmware builds: what we make and how
 
-**Status:** proven on hardware 2026-12-05. Not yet a repeatable script — that is the next step.
+**Status:** proven on hardware 2026-12-05, and now a script: `scripts/build-image.sh`.
+
+```sh
+scripts/build-image.sh v6                  # writes /mnt/netinv-data/firmware/netinv-v6.bin
+BASE_IMAGE=/path/to/base.bin scripts/build-image.sh v7 /path/to/99-netinv
+```
+
+It verifies before reporting success: the bootstrap must pass `sh -n`, must not disable kmwan, and
+the packaged copy must be byte-identical to the one generated (not a stale one from the base).
 
 The XE3000/KAT-K500A fleet runs **GL.iNet's own XE3000 image with our bootstrap baked into the
 ROM squashfs**. Not an upstream OpenWrt build: the 5G modem is driven by a vendor kernel module
