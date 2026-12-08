@@ -195,8 +195,11 @@ ok(syntaxOk, 'passes `sh -n`');
      'it acts only when the handshake is already stale, so it cannot disturb a working tunnel');
   // Re-pointing the peer is preferred to cycling the interface: the interface is our only way in.
   ok(/resolveip/.test(s), 'it re-resolves the endpoint hostname');
-  ok(/wg set "\$IF" peer "\$peer" endpoint/.test(s), 'and re-points the peer at the resolved address');
-  ok(/CYCLE_AFTER=5/.test(s), 'cycling the interface is a last resort, not the first move');
+  ok(/endpoint_dns/.test(s), 'it keeps the original hostname so the hub can be re-resolved');
+  ok(/uci set network\.netinv_wg_hub\.endpoint_host/.test(s),
+     'and persists the resolved ADDRESS into config — netifd reasserts within ~2s, so a bare wg set loses');
+  ok(/uci commit network/.test(s), 'committing it, so it survives the next reload and boot');
+  ok(/CYCLE_AFTER=[5-9]/.test(s), "cycling the interface is a last resort, not the first move");
 }
 
 console.log('\nRESULT:', pass, 'passed,', fail, 'failed');
