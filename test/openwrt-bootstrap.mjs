@@ -28,14 +28,17 @@ ok(s.includes('/etc/init.d/netinv-provision'), 'installs a procd service');
 ok(s.endsWith('exit 0\n'), 'exits 0 so uci-defaults consumes it');
 
 // ---- the reset-survival properties ---------------------------------------------------------------
-// The PROVISIONING service must never respawn: procd would restart it past the done-check and
-// re-apply the whole configuration every minute, forever. The WATCH service in the same bootstrap
-// is the opposite — it is meant to run perpetually and must respawn if it dies, because a watchdog
-// that dies quietly is exactly the failure it exists to prevent. So this asserts per-service.
+// BOTH services must be able to come back on their own.
+//
+// The provisioning service used to have NO respawn, on the grounds that procd would restart it past
+// the done-check and re-apply the configuration every minute. That reasoning is now obsolete: the
+// script exits immediately when /etc/netinv/done exists, so a respawn after success is a no-op.
+// What the missing respawn cost was measured on 2026-12-08: the script died during a modem settle
+// at 05:24 and the unit stayed dark 46 minutes until a person power-cycled it.
 const provSvc = (s.match(/cat > "\$SERVICE"[\s\S]*?\nNETINV_SERVICE/) || [''])[0];
 const watchSvc = (s.match(/cat > "\$WATCH"[\s\S]*?\nNETINV_WATCH_SERVICE/) || [''])[0];
-ok(provSvc && !/procd_set_param respawn/.test(provSvc),
-  'the provisioning service has no respawn — procd would restart it past the done-check and re-apply every minute');
+ok(provSvc && /procd_set_param respawn/.test(provSvc),
+  'the provisioning service respawns, so a kill during a modem settle does not leave the unit dead');
 ok(watchSvc && /procd_set_param respawn/.test(watchSvc),
   'the watch service DOES respawn — a watchdog that dies quietly is the failure it prevents');
 // The done-marker alone is no longer sufficient. Measured on the lab unit: stage 2 applied, its
@@ -63,7 +66,7 @@ ok(s.includes('/etc/init.d/network reload'), 'reloads network between APN attemp
 ok(s.includes('uci -q get network.modem_0001 >/dev/null 2>&1 ||'), 'creates the modem interface if absent');
 
 // ---- ordering: no fetch before there is a route ---------------------------------------------------
-const routeIdx = s.indexOf('ensure_wan ||');
+const routeIdx = s.indexOf('if ! ensure_wan;');
 const fetchIdx = s.indexOf('wget -q -O');
 ok(routeIdx !== -1 && fetchIdx !== -1 && routeIdx < fetchIdx, 'gets a WAN before attempting the fetch');
 
@@ -107,16 +110,34 @@ for (const bad of [{ token: 't' }, { baseUrl: 'https://a.test' }, { baseUrl: 'ht
   ok(/\[ -x \/etc\/init\.d\/gl-cloud \]/.test(s), 'guarded, so a build without it does not fail the bootstrap');
 }
 
-// ---- it retries in-service, not only on the next boot ------------------------------------------
-// Measured failure: the platform answered 409 while its safety check refused a generated config.
-// The unit fetched nothing and exited; procd does not respawn it, so it stayed unmanaged until a
-// power cycle. A unit that needs a person on site after a server-side fix is a truck roll.
+// ---- it retries in-service, FOREVER ----------------------------------------------------------
+// Measured failure, twice, and the second one cost a site visit:
+//   * the platform answered 409 while its safety check refused a generated config; the unit
+//     fetched nothing and exited, so it stayed unmanaged until a power cycle.
+//   * 2026-12-08: reset fired 05:17:33Z, the unit rebooted at 05:24:01Z, then nothing reached the
+//     platform until 06:10:49Z — which was a person pressing the power button. The modem had not
+//     settled inside the APN rotation window, ensure_wan failed, the script exited, and procd had
+//     no respawn, so the unit sat dark for 46 minutes.
+//
+// A bounded retry is only defensible when something else can still recover the unit. Nothing can:
+// the only person who could reboot it is the one who would have to drive there. So the loop must
+// never exit on a transient failure, and it must slow down instead of stopping.
 {
-  ok(/NETINV_MAX_TRIES=6/.test(s), 'the fetch loop is bounded, so a genuinely rejected config cannot spin forever');
-  ok(/while \[ "\$NETINV_TRIES" -lt "\$NETINV_MAX_TRIES" \]/.test(s), 'and it actually loops in this service');
+  ok(/while :; do/.test(s), 'the provisioning loop retries indefinitely');
+  ok(!/gave up after/.test(s), 'it no longer gives up after a fixed number of attempts');
+  ok(!/NETINV_MAX_TRIES/.test(s), 'the bounded attempt counter is gone entirely');
+  ok(/retrying in \$\{NETINV_DELAY\}s/.test(s), 'it says how long until the next attempt');
+  ok(/NETINV_DELAY=\$\(\( NETINV_DELAY \* 2 \)\)/.test(s), 'and backs off, so a wedged modem is not hammered');
+  ok(/NETINV_DELAY.*-gt 300/.test(s), 'capped at 5 minutes — slow, but never effectively stopped');
   ok(/platform refused: \$\(head -c 120/.test(s), 'a refusal body is logged, so the reason is visible in logread');
-  ok(!/^\s*wget -q -O \/tmp\/netinv-stage2\.sh "\$URL" 2>\/dev\/null \|\| \{ log "fetch failed; will retry"; exit 1; \}$/m.test(s),
-    'the old exit-on-first-failure path is gone');
+}
+
+// The services must survive a kill, not just their own logic.
+{
+  ok(/procd_set_param respawn 3600 5 5/.test(provSvc),
+     'the provisioning service respawns, so a kill during a modem settle does not leave it dead');
+  ok(/\[ -f \/etc\/netinv\/done \]/.test(s),
+     'safe to respawn because the script exits immediately once provisioned');
 }
 
 // The refusal log must keep its escape sequences INTACT. Written carelessly, `tr -d '\r\n'` ends
