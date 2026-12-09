@@ -90,6 +90,14 @@ ok(SH.indexOf('/provision/onboard') < SH.indexOf('/etc/netinv/fetch.sh'),
    'it enrolls BEFORE fetching config — a unit fetching first gets a 404 and cannot retry');
 ok(/rm -f \/etc\/netinv\/done/.test(SH),
    'it clears the done marker, because onboarding is an explicit request to reapply');
+ok(/function identityFrom/.test(SRC) && /cell_imei:/.test(SRC) && /cell_sim:/.test(SRC) && /cell_phone:/.test(SRC),
+   'service number, IMEI and ICCID are stored when the router reports them');
+ok(/prov_admin_password/.test(SRC) && /default admin password recorded/.test(SRC),
+   'a unit with no password of its own gets the platform default recorded');
+ok(!/res\.status\(ok \? 200 : 502\)\.json\([\s\S]{0,500}admin_password/.test(SRC),
+   'the response does not carry the password');
+ok(/AT\+GSN/.test(SH) && /AT\+QCCID/.test(SH) && /AT\+CNUM/.test(SH) && /AT\+CIMI/.test(SH),
+   'the script reads IMEI, ICCID, service number and IMSI off the modem');
 ok(/platform=openwrt/.test(SH), 'it tells the platform this is OpenWrt');
 ok(SH.indexOf('[ -x /etc/netinv/fetch.sh ]') < SH.indexOf('sysupgrade -n'),
    'it only reaches the flash on the stock-firmware branch');

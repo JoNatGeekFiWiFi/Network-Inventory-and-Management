@@ -36,7 +36,30 @@ SERIAL=$(dd if=/dev/mmcblk0p3 bs=1 count=4096 2>/dev/null | tr -c '0-9A-Za-z_.-'
 
 MAC=$(cat /sys/class/net/br-lan/address 2>/dev/null || echo '')
 MODEL=$(cat /tmp/sysinfo/model 2>/dev/null || echo '')
-log "serial=$SERIAL mac=$MAC model=$MODEL"
+FW=$(sed -n '1p' /etc/glversion 2>/dev/null || true)
+
+# Modem identity. Quectel is 2c7c; the others are Sierra, Telit and Huawei, which show up on
+# some GL builds. A missing modem must not abort enrollment — set -e is on.
+BUS=''
+for d in /sys/bus/usb/devices/*; do
+  [ -f "$d/idVendor" ] || continue
+  case $(cat "$d/idVendor" 2>/dev/null) in
+    2c7c|1199|1bc7|12d1) BUS=$(basename "$d"); break;;
+  esac
+done
+atq() {
+  [ -n "$BUS" ] || return 0
+  command -v gl_modem >/dev/null 2>&1 || return 0
+  gl_modem -B "$BUS" AT "$1" 2>/dev/null | tr -d '\r' || true
+}
+IMEI=$(atq AT+GSN | grep -Eo '[0-9]{15}' | head -1 || true)
+ICCID=$(atq AT+QCCID | grep -Eo '[0-9]{18,22}' | head -1 || true)
+PHONE=$(atq AT+CNUM | grep -Eo '\+?[0-9]{10,15}' | head -1 || true)
+IMSI=$(atq AT+CIMI | grep -Eo '[0-9]{14,15}' | head -1 || true)
+CARRIER=$(atq 'AT+COPS?' | sed -n 's/.*"\([^"]*\)".*/\1/p' | head -1 || true)
+MODEM=$(atq ATI | grep -Eo 'RM[0-9]+[A-Z-]*|EC[0-9]+|EG[0-9]+|EM[0-9]+|ME[0-9]+' | head -1 || true)
+log "serial=$SERIAL mac=$MAC model=$MODEL fw=$FW"
+log "imei=$IMEI iccid=$ICCID phone=$PHONE imsi=$IMSI carrier=$CARRIER modem=$MODEM"
 
 # --- reach the platform -----------------------------------------------------------------------
 # A unit that cannot resolve or route here will otherwise sit silently. Fail loudly and early.
@@ -52,7 +75,7 @@ fi
 # break the form body; serial and MAC never have them.
 enc() { printf '%s' "$1" | sed 's/%/%25/g; s/ /%20/g; s/+/%2B/g; s/&/%26/g'; }
 RESP=$(uclient-fetch -q -O - \
-  --post-data "serial=$SERIAL&mac=$(enc "$MAC")&model=$(enc "$MODEL")&platform=openwrt" \
+  --post-data "serial=$SERIAL&mac=$(enc "$MAC")&model=$(enc "$MODEL")&platform=openwrt&fw=$(enc "$FW")&imei=$(enc "$IMEI")&iccid=$(enc "$ICCID")&phone=$(enc "$PHONE")&imsi=$(enc "$IMSI")&carrier=$(enc "$CARRIER")&modem=$(enc "$MODEM")" \
   "$BASE/provision/onboard?token=$TOKEN" 2>/dev/null) || {
     log "FATAL: enrollment request failed"
     exit 1

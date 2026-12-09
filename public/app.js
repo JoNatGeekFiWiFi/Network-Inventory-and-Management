@@ -1486,7 +1486,14 @@ async function renderDevice(id) {
     info.push(['Polled SIM billing account', esc(o.account ? o.carrier+' · '+o.account+(o.cached ? ' (last verified '+(o.verifiedAt || 'previously')+'; Finance unavailable)' : '') : 'No verified match')],
               ['Polled service number', esc(o.phone)], ['Polled SIM/ICCID', esc(o.iccid)]);
   }
-  if (d.cell_carrier) { info.push(['Cellular carrier', d.cell_carrier]); info.push(['Phone', d.cell_phone || '—']); info.push(['IMEI', d.cell_imei || '—']); info.push(['SIM/ICCID', d.cell_sim || '—']); }
+  if (d.cell_carrier || d.cell_phone || d.cell_imei || d.cell_sim || d.cell_imsi || d.modem_model) {
+    info.push(['Cellular carrier', d.cell_carrier || '—']);
+    info.push(['Service number', d.cell_phone || '—']);
+    info.push(['IMEI', d.cell_imei || '—']);
+    info.push(['SIM/ICCID', d.cell_sim || '—']);
+    if (d.cell_imsi) info.push(['IMSI', d.cell_imsi]);
+    if (d.modem_model) info.push(['Modem', d.modem_model]);
+  }
 
   let ifaces = [];
   try { ifaces = d.interfaces_json ? JSON.parse(d.interfaces_json) : []; } catch {}

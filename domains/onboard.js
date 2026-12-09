@@ -19,6 +19,30 @@ import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { nextFreeAddress, hubAddress, contains } from '../lib/ipam.js';
 import { createHub } from '../lib/wghub.js';
 
+/** What the enroll script read off the unit. Anything that does not match is dropped, not stored. */
+function identityFrom(b) {
+  const clip = (v, n) => {
+    const s = String(v == null ? '' : v).replace(/[\r\n\0]/g, '').trim();
+    return s.length > n ? '' : s;
+  };
+  const imei = clip(b.imei, 15);
+  const iccid = clip(b.iccid, 22);
+  const phone = clip(b.phone, 16);
+  const imsi = clip(b.imsi, 15);
+  const carrier = clip(b.carrier, 40);
+  const modem = clip(b.modem, 40);
+  const fw = clip(b.fw, 40);
+  return {
+    cell_imei: /^\d{15}$/.test(imei) ? imei : '',
+    cell_sim: /^\d{18,22}$/.test(iccid) ? iccid : '',
+    cell_phone: /^\+?\d{10,15}$/.test(phone) ? phone : '',
+    cell_imsi: /^\d{14,15}$/.test(imsi) ? imsi : '',
+    cell_carrier: carrier && !/[^A-Za-z0-9 .&+-]/.test(carrier) ? carrier : '',
+    modem_model: modem && /^[A-Za-z0-9][A-Za-z0-9._+-]{1,39}$/.test(modem) ? modem : '',
+    fw_version: fw && /^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,39}$/.test(fw) ? fw : ''
+  };
+}
+
 /**
  * Everything that should exist as a peer on the hub.
  *
@@ -197,6 +221,42 @@ export default function registerOnboard(app, ctx) {
         d = db.prepare('SELECT * FROM devices WHERE id=?').get(d.id);
       }
       step('already in inventory', true, `device#${d.id} ${d.name}`);
+    }
+
+    // Identity the router just read off itself. Empty fields are left alone, so a modem that has
+    // not registered yet cannot wipe a value from an earlier run. A present value is what the
+    // hardware says now, which is the point of polling at enroll time.
+    const idn = identityFrom(b);
+    const sets = [];
+    const vals = [];
+    for (const [col, val] of Object.entries(idn)) {
+      if (!val) continue;
+      sets.push(col + '=?');
+      vals.push(val);
+    }
+    if (sets.length) {
+      db.prepare('UPDATE devices SET ' + sets.join(', ') + ' WHERE id=?').run(...vals, d.id);
+      d = db.prepare('SELECT * FROM devices WHERE id=?').get(d.id);
+    }
+    step('read identity', true, sets.length
+      ? Object.keys(idn).filter(k => idn[k]).join(', ')
+      : 'no modem identity reported (no SIM, or the modem was not up)');
+
+    // The platform default becomes this unit's password when it has none of its own. Stage 2 then
+    // sets that password on the router. The value is never put in the response, the email or the
+    // audit line. A unit that already has a password keeps it.
+    if (!d.admin_password) {
+      const defPw = getSetting('prov_admin_password') || '';
+      if (!defPw) {
+        step('default admin password', false, 'no platform default is set');
+      } else {
+        db.prepare(`UPDATE devices SET admin_password=?, admin_username=COALESCE(NULLIF(admin_username, ''), 'root') WHERE id=?`).run(defPw, d.id);
+        d = db.prepare('SELECT * FROM devices WHERE id=?').get(d.id);
+        audit(actor, 'edit', 'device#' + d.id, 'default admin password recorded');
+        step('default admin password', true, 'recorded on the device');
+      }
+    } else {
+      step('default admin password', true, 'device already has its own');
     }
 
     // ---- 2. overlay address + keys ---------------------------------------------------------

@@ -15,20 +15,27 @@ uclient-fetch -q -O - 'https://management.geekitek.com/enroll.sh?token=<TOKEN>' 
 
 ## What it does, in order
 
-1. **Identity.** Derives the serial from `/dev/mmcblk0p3` by pattern (`GL-[0-9A-Za-z]{6,}`), with
-   the LAN MAC as fallback — the *same* derivation the ROM bootstrap uses. Two different ids for
-   one router would mean two inventory rows and two overlay addresses.
-2. **Enroll.** `POST /provision/onboard` — creates the inventory device, allocates a WireGuard
+1. **Board identity.** Derives the serial from `/dev/mmcblk0p3` by pattern (`GL-[0-9A-Za-z]{6,}`),
+   with the LAN MAC as fallback — the *same* derivation the ROM bootstrap uses. Two different ids
+   for one router would mean two inventory rows and two overlay addresses.
+2. **Modem identity.** Reads the modem with `gl_modem`: IMEI (`AT+GSN`), ICCID (`AT+QCCID`),
+   service number (`AT+CNUM`), IMSI (`AT+CIMI`), carrier and modem model, plus the GL firmware
+   version. A missing modem does not stop enrollment. The platform stores whatever matches; it
+   does not blank a value the modem failed to report this time.
+3. **Password.** If the device has no admin password, the platform default
+   (`prov_admin_password`) is recorded on it. Stage 2 sets that password on the router after the
+   flash. The password is not sent to the script, and it is not in the response or the email.
+4. **Enroll.** `POST /provision/onboard` — creates the inventory device, allocates a WireGuard
    address, generates a keypair, adds the peer to the hub. With no name given, the device is
    named `Spark <id>` (Spark 81, Spark 82, …). The customer name is set later, when the unit is
    assigned. A re-run never renames. The script sends `platform=openwrt`; without that, an unset
    platform is treated as RouterOS and the unit would be handed the wrong configuration.
-3. **Image, only if this is stock firmware.** If `/etc/netinv/fetch.sh` is missing, the script
+5. **Image, only if this is stock firmware.** If `/etc/netinv/fetch.sh` is missing, the script
    downloads `POST /provision/firmware` (token in the body), checks the sha256 from the enroll
    response, runs `sysupgrade -T`, then `sysupgrade -n`. The SSH session drops. After reboot the
    baked bootstrap fetches the configuration on its own. A unit that already has our bootstrap
    is not re-flashed; it clears `/etc/netinv/done` and runs `fetch.sh` instead.
-4. **Report.** The platform emails success or failure; the unit prints the enroll response,
+6. **Report.** The platform emails success or failure; the unit prints the enroll response,
    including the Spark name, before a stock unit flashes.
 
 ## Why the server does not push firmware

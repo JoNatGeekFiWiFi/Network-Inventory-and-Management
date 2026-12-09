@@ -59,6 +59,10 @@ export function migrate() {
   ensure('devices', 'ros_version', 'TEXT');
   ensure('devices', 'fw_version', 'TEXT');
   ensure('devices', 'fw_upgrade', 'TEXT');
+  // Modem identity the enroll command reads off the SIM. Separate from cell_sim (the ICCID) and
+  // cell_imei so a service number, a SIM and a radio stay three different facts.
+  ensure('devices', 'cell_imsi', 'TEXT');
+  ensure('devices', 'modem_model', 'TEXT');
   ensure('devices', 'enroll_pending', 'INTEGER DEFAULT 0');
   ensure('devices', 'enrolled_at', 'TEXT');
   ensure('devices', 'last_polled', 'TEXT');
