@@ -28,9 +28,10 @@ async function up(url, tries = 40) {
 let totalPass = 0, totalFail = 0, failedSuites = [];
 for (const suite of suites) {
   rmSync(DB, { force: true }); rmSync(DB + '-wal', { force: true }); rmSync(DB + '-shm', { force: true });
+  for (const x of ['', '.pub', '.previous', '.pub.previous']) rmSync(DB + '.mgmtkey' + x, { force: true });
   const srv = spawn(process.execPath, ['server.js'], {
     cwd: ROOT, stdio: 'ignore',
-    env: { ...process.env, DB_PATH: DB, PORT: String(PORT), SAMPLER: 'off', IMAP: 'off', OUI_FETCH: 'off' }
+    env: { ...process.env, DB_PATH: DB, PORT: String(PORT), SAMPLER: 'off', IMAP: 'off', OUI_FETCH: 'off', MGMT_SSH_KEY: DB + '.mgmtkey' }
   });
   const ok = await up(`http://localhost:${PORT}/portal`);
   if (!ok) { console.log(`✗ ${suite} — server failed to start`); failedSuites.push(suite); totalFail++; srv.kill(); continue; }
@@ -58,5 +59,6 @@ for (const suite of suites) {
   }
 }
 rmSync(DB, { force: true }); rmSync(DB + '-wal', { force: true }); rmSync(DB + '-shm', { force: true });
+for (const x of ['', '.pub', '.previous', '.pub.previous']) rmSync(DB + '.mgmtkey' + x, { force: true });
 console.log(`\n${totalPass} passed, ${totalFail} failed` + (failedSuites.length ? ` — failing: ${failedSuites.join(', ')}` : ''));
 process.exit(failedSuites.length ? 1 : 0);

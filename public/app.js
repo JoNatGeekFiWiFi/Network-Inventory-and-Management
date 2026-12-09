@@ -3147,7 +3147,18 @@ async function renderSettings() {
           : `Fleet reports: <span class="mono">${esc((s.prov_lan_suggested && s.prov_lan_suggested.value) || '—')}</span> on ${s.prov_lan_suggested ? s.prov_lan_suggested.count : 0} of ${s.prov_lan_suggested ? s.prov_lan_suggested.total : 0} router(s),
         DNS <span class="mono">${esc((s.prov_dns_suggested && s.prov_dns_suggested.value) || '—')}</span> on ${s.prov_dns_suggested ? s.prov_dns_suggested.count : 0}.`}
         ${(s.prov_lan_suggested && s.prov_lan_suggested.usable) || (s.prov_dns_suggested && s.prov_dns_suggested.usable) ? `<button class="btn" style="margin-left:8px" onclick="fillLanFromFleet()"><i class="ti ti-wand"></i> Use fleet values</button>` : ''}</div>` : `<div class="help">No router has reported a LAN address yet — the documented defaults apply until one does.</div>`}
-      ${field('Generic admin password', 'prov_admin_password', '', { mono: true, ph: s.has_prov_admin_password ? 'unchanged' : 'admin password for fresh units' })}
+      ${field('Default admin / root password', 'prov_admin_password', '', { mono: true, ph: s.has_prov_admin_password ? 'unchanged' : 'used for any unit with no password of its own' })}
+      <div class="help">Set on every router that has no admin password of its own (its stage-2 config sets it), and tried by the server whenever a router rejects its stored password.</div>
+      <h3 style="margin:18px 0 8px;font-size:14px"><i class="ti ti-key"></i> Management SSH key</h3>
+      <div class="help">The server's own root key. It is baked into every new firmware image and installed by every configuration, so the server can still get in when no password works. The private half stays on the server's disk.</div>
+      ${s.mgmt_ssh_pubkey
+        ? `<div class="fld"><label class="fl">Public key (safe to share)</label><textarea readonly rows="2" style="font-family:var(--mono);font-size:12px;background:var(--surface2)">${esc(s.mgmt_ssh_pubkey)}</textarea></div>
+           <div class="small sec-muted">Fallbacks active: key ${s.mgmt_ssh_fallbacks && s.mgmt_ssh_fallbacks.key ? 'yes' : 'NO'}, default password ${s.mgmt_ssh_fallbacks && s.mgmt_ssh_fallbacks.password ? 'yes' : 'no'}</div>`
+        : `<div class="small" style="color:var(--warn,#b45309)">No management key yet.</div>`}
+      <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
+        <button class="btn" onclick="genMgmtKey(${s.mgmt_ssh_pubkey ? 'true' : 'false'})"><i class="ti ti-key"></i> ${s.mgmt_ssh_pubkey ? 'Replace key…' : 'Generate key'}</button>
+        ${s.mgmt_ssh_pubkey ? `<button class="btn" onclick="pushMgmtKey()" title="Install the key on every reachable OpenWrt router that is not archived"><i class="ti ti-send"></i> Install on deployed OpenWrt routers</button>` : ''}
+      </div>
       <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap"><button class="btn primary" onclick="saveProv()"><i class="ti ti-check"></i> Save</button>
       <button class="btn" onclick="regenProv()" title="Replace the provisioning token — configs already on routers keep the old token and will stop phoning home until re-loaded"><i class="ti ti-refresh"></i> Regenerate token</button></div>
       <div class="help">Set the public URL (reachable from devices' WAN over HTTPS). Per-device default configs are on each device's Config backups page; the provisioning node uses the generic config + these bench WiFi/admin defaults.</div>
@@ -3557,6 +3568,24 @@ async function addNode() {
 async function delNode(id) {
   if (!confirm('Delete this provisioning node? Its token stops working.')) return;
   try { await api('/nodes/' + id, { method: 'DELETE' }); toast('Deleted'); renderSettings(); } catch (e) { toast(e.message); }
+}
+async function armProvision(id) {
+  try { const r = await api(`/devices/${id}/provision-arm`, { method: 'POST', body: { minutes: 30 } }); toast(`Armed: one configuration fetch allowed in the next ${r.armed_minutes} min`); } catch (e) { toast(e.message); }
+}
+async function installMgmtKey(id) {
+  try { const r = await api(`/devices/${id}/install-mgmt-key`, { method: 'POST' }); toast(`Management key ${r.result} (logged in via ${r.via})`); } catch (e) { toast(e.message); }
+}
+async function genMgmtKey(replacing) {
+  if (replacing && !confirm('Replace the management SSH key?\n\nEvery router carries the CURRENT public key. After replacing, the server cannot use the key on any router until it has been given the new one (re-install, re-provision, or a new firmware image). The old key is kept on the server as a .previous file.')) return;
+  try { await api('/settings/mgmt-ssh-key/generate', { method: 'POST', body: replacing ? { confirm: 'replace' } : {} }); toast(replacing ? 'Key replaced' : 'Key generated'); renderSettings(); } catch (e) { toast(e.message); }
+}
+async function pushMgmtKey() {
+  if (!confirm('Install the management key on every reachable OpenWrt router (archived devices are skipped)? Existing keys on the routers are kept.')) return;
+  toast('Installing… this logs in to each router in turn');
+  try { const r = await api('/fleet/install-mgmt-key', { method: 'POST' });
+    const bad = r.results.filter(x => !x.ok);
+    alert(`Installed on ${r.succeeded} of ${r.total} OpenWrt routers.` + (bad.length ? '\n\nFailed:\n' + bad.map(x => `${x.name}: ${x.error}`).join('\n') : ''));
+  } catch (e) { toast(e.message); }
 }
 async function regenProv() {
   if (!confirm('Regenerate the provision token? You must re-download and re-flash default configs that embed the old token.')) return;
@@ -4055,6 +4084,11 @@ async function renderDeviceBackups(id) {
     <div class="card" style="margin-top:14px"><div class="hd"><h2><i class="ti ti-rocket"></i> Default config (Netinstall)</h2>
       <a class="btn sm" href="/api/devices/${id}/default-config"><i class="ti ti-download"></i> Download .rsc</a></div>
       <div class="help" style="padding:8px 14px">Load this as the <b>default configuration</b> via Netinstall so it survives the reset button. It sets up users, WiFi, a baseline firewall, and a phone-home script: after a reset the router installs its assigned packages then restores its latest backup automatically (by serial number, over WAN/HTTPS — no overlay needed). Requires Settings → Zero-touch provisioning (public URL + token). ${d.serial ? '' : '<b style="color:var(--warning)">Poll this device first so its serial number is on file — the phone-home matches by serial.</b>'}</div></div>
+    <div class="card" style="margin-top:14px"><div class="hd"><h2><i class="ti ti-shield-lock"></i> Recovery access</h2></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;padding:8px 14px">
+        <button class="btn sm" onclick="armProvision(${id})" title="Allow this unit to fetch its configuration once in the next 30 minutes, even though its tunnel is up"><i class="ti ti-lock-open"></i> Allow one re-provision</button>
+        <button class="btn sm" onclick="installMgmtKey(${id})" title="Install the server's management SSH key on this router over its current login"><i class="ti ti-key"></i> Install management key</button></div>
+      <div class="help" style="padding:0 14px 8px">A configuration request from a unit whose tunnel is up is refused (the unit is already managed, so a request then is a test, or someone else holding the token). Allow one re-provision when you are re-provisioning it on purpose.</div></div>
     <div class="card" style="margin-top:14px"><div class="hd"><h2><i class="ti ti-package"></i> Assigned packages</h2><a class="btn sm" href="#/packages"><i class="ti ti-external-link"></i> Library</a></div>
       <div id="pkgAssign"><div class="row muted">Loading…</div></div></div>`;
   loadDevicePackages(id);

@@ -11,6 +11,7 @@ import net from "node:net";
 import { r2 } from "../lib/core.js";
 import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
 import { sshExec } from "../lib/sshexec.js";
+import { createGuard, tokenFrom, tokenMatches, tunnelState } from "../lib/provisionguard.js";
 import { buildForDevice, settingsFrom } from "../lib/defaultconfig/index.js";
 import { fleetDefaults } from "../lib/defaultconfig/fleet.js";
 
@@ -673,45 +674,131 @@ export default function registerNetwork(app, ctx) {
   });
 
   // Stage 2: what a freshly-reset router fetches by serial. Token-gated, no session, never
-  // served for an archived device.
-  app.get('/provision/config/:serial', (req, res) => {
-    const token = getSetting('provision_token');
-    if (!token || req.query.token !== token) return res.status(403).type('text/plain').send('# forbidden');
+  // served for an archived device — and guarded (lib/provisionguard.js): refused while the unit's own
+  // tunnel is live unless an operator armed it, rate-limited per serial, and every serve or refusal
+  // is audited and emailed with the source address.
+  //
+  // POST with the token in the body is the current form (new bootstraps). GET with ?token= stays for
+  // units already in the field; it works the same but leaves the token in the access log.
+  const provGuard = createGuard();
+  ctx.provisionGuard = provGuard;
+  const notifyTo = () => getSetting('access_notify_email') || getSetting('mail_from') || '';
+  const provNotice = (subject, lines) => {
+    const to = notifyTo();
+    if (!to || !ctx.mailSafe) return;
+    ctx.mailSafe({ to, subject: '[netinv] ' + subject, text: lines.filter(Boolean).join('\n') });
+  };
+  const routerActor = (serial) => ({ user: { email: 'router:' + serial, role: 'router' } });
+  const ipOf = (req) => { try { return ctx.clientIp ? ctx.clientIp(req) : req.ip; } catch { return req.ip; } };
+
+  const serveConfig = async (req, res) => {
+    const { token: given, via } = tokenFrom(req);
+    if (!tokenMatches(given, getSetting('provision_token'))) return res.status(403).type('text/plain').send('# forbidden');
     const serial = String(req.params.serial || '').replace(/\.rsc$/i, '').trim();
     if (!serial) return res.status(400).type('text/plain').send('# no serial');
+    const ip = ipOf(req);
     const d = deviceWithModel('d.serial=? COLLATE NOCASE', serial);
     if (!d || d.archived_at) {
-      try { audit({ user: { email: 'router:' + serial } }, 'provision_miss', 'serial#' + serial, 'no active device'); } catch {}
+      try { audit(routerActor(serial), 'provision_miss', 'serial#' + serial, `no active device; from ${ip}`); } catch {}
+      provNotice(`Unknown serial asked for a configuration: ${serial}`, [`serial: ${serial}`, `from:   ${ip}`, '', 'A valid provisioning token was presented for a serial that is not in inventory (or is archived).', 'If no unit was just reset, the token may be in someone else\'s hands.']);
       return res.status(404).type('text/plain').send('# unknown device');
     }
-    // A RouterOS script sent to an OpenWrt device is worse than nothing: it would be sourced by
-    // busybox shell and fail line by line, possibly while the unit is mid-reset. Each platform now
-    // has its own generator, so dispatch rather than refuse.
+    let hub = null;
+    try { hub = ctx.wgHubStatus ? await ctx.wgHubStatus() : null; } catch { hub = null; }
+    const tunnel = tunnelState(d, hub);
+    const decision = provGuard.decide({ serial, tunnel });
+    if (!decision.allow) {
+      try { audit(routerActor(serial), 'provision_refused', 'device#' + d.id, `${decision.reason}; from ${ip}`); } catch {}
+      provNotice(`Configuration request REFUSED: ${d.name}`, [`device: ${d.name} (#${d.id})`, `serial: ${serial}`, `from:   ${ip}`, `why:    ${decision.reason}`, '', 'If you are re-provisioning this unit on purpose, arm it from its device page and let it retry.']);
+      return res.status(decision.status || 409).type('text/plain').send('# refused: ' + decision.reason);
+    }
+    // A RouterOS script sent to an OpenWrt device is worse than nothing, so dispatch by platform.
     const r = buildForDevice(d, { model: d.model_name, has_wifi: d.has_wifi, has_cellular: d.has_cellular }, genSettings(), { fleet: fleetLan() });
     if (!r.ok) {
       // Serving a configuration that failed its own checks is how a router comes back broken.
-      try { audit({ user: { email: 'router:' + serial } }, 'provision_refused', 'device#' + d.id,
+      try { audit(routerActor(serial), 'provision_refused', 'device#' + d.id,
         [...(r.bootstrap ? r.bootstrap.errors : []), ...r.configuration.errors].join('; ').slice(0, 300)); } catch {}
       return res.status(409).type('text/plain').send('# refused: configuration failed checks');
     }
-    try { audit({ user: { email: 'router:' + serial } }, 'provision_config', 'device#' + d.id, 'served generated stage 2'); } catch {}
+    provGuard.record(serial);
+    try { audit(routerActor(serial), 'provision_config', 'device#' + d.id, `served stage 2 (${decision.reason}; token via ${via}) to ${ip}`); } catch {}
+    provNotice(`Configuration served: ${d.name}`, [`device: ${d.name} (#${d.id})`, `serial: ${serial}`, `from:   ${ip}`, `basis:  ${decision.reason}`, via === 'query' ? 'note:   token sent in the URL (pre-hardening bootstrap)' : null, '', 'Expected after a reset or a re-provision. If neither happened, treat the token as leaked: regenerate it and rebuild the image.']);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(r.configuration.text);
+  };
+  app.get('/provision/config/:serial', serveConfig);
+  app.post('/provision/config/:serial', express.urlencoded({ extended: false, limit: '4kb' }), serveConfig);
+
+  // Operator: allow ONE re-fetch for a unit whose tunnel is up (otherwise refused as above).
+  app.post('/api/devices/:id/provision-arm', requireNoc, (req, res) => {
+    const d = db.prepare('SELECT id, name, serial FROM devices WHERE id=? AND archived_at IS NULL').get(req.params.id);
+    if (!d || !d.serial) return res.status(404).json({ error: 'No active device with a serial' });
+    const minutes = Math.min(240, Math.max(5, Number((req.body || {}).minutes) || 30));
+    provGuard.arm(d.serial, minutes);
+    audit(req, 'edit', 'device#' + d.id, `armed for one configuration fetch (${minutes} min)`);
+    res.json({ ok: true, armed_minutes: minutes });
+  });
+
+  // ---- install the management SSH key on routers that are already deployed ----
+  // New units get the key from the ROM bootstrap and from stage 2. Units in the field got neither, so
+  // this pushes it over their existing login. OpenWrt only for now: RouterOS takes the key through
+  // its stage-2 config, and DD-WRT keeps keys in nvram, which is a different job.
+  const KEY_SCRIPT = 'mkdir -p /etc/dropbear && chmod 700 /etc/dropbear && f=/etc/dropbear/authorized_keys && ' +
+    '{ grep -qxF "$1" "$f" 2>/dev/null && echo present || { echo "$1" >> "$f" && echo added; }; } && chmod 600 "$f"';
+  async function installMgmtKey(d) {
+    const key = (getSetting('mgmt_ssh_pubkey') || '').trim();
+    if (!key) return { ok: false, error: 'No management SSH key yet: generate one in Settings first' };
+    if (platformOf(d) !== 'openwrt') return { ok: false, error: `Not supported on ${platformOf(d)} yet` };
+    if (!d.mgmt_address) return { ok: false, error: 'No management address' };
+    const r = await sshExec({ host: d.mgmt_address, username: d.admin_username || 'root', password: d.admin_password || '', timeoutMs: 15000, argv: ['sh', '-c', KEY_SCRIPT, 'sh', key] });
+    if (!r.ok) return { ok: false, error: r.error || 'failed' };
+    return { ok: true, result: String(r.stdout || '').trim() || 'done', via: r.via || 'device-password' };
+  }
+  app.post('/api/devices/:id/install-mgmt-key', requireNoc, async (req, res) => {
+    const d = db.prepare('SELECT * FROM devices WHERE id=? AND archived_at IS NULL').get(req.params.id);
+    if (!d) return res.status(404).json({ error: 'No active device' });
+    const r = await installMgmtKey(d);
+    audit(req, 'edit', 'device#' + d.id, 'management SSH key: ' + (r.ok ? r.result + ' via ' + r.via : 'FAILED ' + r.error));
+    res.status(r.ok ? 200 : 502).json(r);
+  });
+  app.post('/api/fleet/install-mgmt-key', requireNoc, async (req, res) => {
+    // Never contact archived devices. Sequential: dozens of parallel SSH logins look like an attack to
+    // anything watching, and a slow unit must not starve the rest.
+    const rows = db.prepare("SELECT * FROM devices WHERE archived_at IS NULL AND mgmt_address IS NOT NULL AND mgmt_address <> ''").all()
+      .filter((d) => platformOf(d) === 'openwrt');
+    const results = [];
+    for (const d of rows) {
+      const r = await installMgmtKey(d);
+      results.push({ id: d.id, name: d.name, ...r });
+    }
+    const ok = results.filter((r) => r.ok).length;
+    audit(req, 'edit', 'fleet', `management SSH key pushed: ${ok}/${results.length} OpenWrt units`);
+    res.json({ ok: true, total: results.length, succeeded: ok, results });
   });
 
   // Applied-ack: the router proves it is alive after applying, which is what lets the platform
   // report a reset as recovered rather than guessing.
-  app.get('/provision/ack/:serial', (req, res) => {
-    const token = getSetting('provision_token');
-    if (!token || req.query.token !== token) return res.status(403).type('text/plain').send('# forbidden');
+  const ackConfig = (req, res) => {
+    const { token: given } = tokenFrom(req);
+    if (!tokenMatches(given, getSetting('provision_token'))) return res.status(403).type('text/plain').send('# forbidden');
     const serial = String(req.params.serial || '').trim();
     const d = db.prepare('SELECT id, name FROM devices WHERE serial=? COLLATE NOCASE AND archived_at IS NULL').get(serial);
     if (!d) return res.status(404).type('text/plain').send('# unknown device');
     db.prepare("UPDATE devices SET last_polled=COALESCE(last_polled, datetime('now')) WHERE id=?").run(d.id);
-    try { audit({ user: { email: 'router:' + serial } }, 'provision_ack', 'device#' + d.id, 'configuration applied'); } catch {}
+    try { audit(routerActor(serial), 'provision_ack', 'device#' + d.id, 'configuration applied; from ' + ipOf(req)); } catch {}
+    // A reset unit comes back with the vendor's open forwarding. Re-apply the customer's current
+    // suspension state now rather than waiting for the next enforcement pass.
+    // Delayed a minute: the ack is sent the moment stage 2 verifies, and the tunnel the enforcement
+    // runs over may still be settling.
+    if (ctx.suspension && typeof ctx.suspension.deviceReactivated === 'function' && process.env.SUSPEND !== 'off') {
+      const t = setTimeout(() => ctx.suspension.deviceReactivated(d.id).catch((e) => console.warn('post-ack suspension check failed:', e.message)), 60_000);
+      if (t.unref) t.unref();
+    }
     res.type('text/plain').send('# ok');
-  });
+  };
+  app.get('/provision/ack/:serial', ackConfig);
+  app.post('/provision/ack/:serial', express.urlencoded({ extended: false, limit: '4kb' }), ackConfig);
 
   // Phone-home restore (legacy): a freshly-reset router fetches its saved BACKUP by serial.
   // Kept so existing default configs keep working, but it cannot restore credentials — the

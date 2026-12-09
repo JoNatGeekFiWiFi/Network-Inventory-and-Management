@@ -212,7 +212,7 @@ ok(syntaxOk, 'passes `sh -n`');
   ok(/wgwatch\.sh/.test(s), 'it runs a dedicated watchdog script');
   ok(/netinv-wgwatch enable/.test(s), 'and is enabled at boot, so a reset restores it');
   // It must only act on a STALE handshake, never on a healthy one.
-  ok(/IDLE_LIMIT=180/.test(s) && /age" -gt "\$IDLE_LIMIT/.test(s),
+  ok(/IDLE_LIMIT=300/.test(s) && /age" -gt "\$IDLE_LIMIT/.test(s),
      'it acts only when the handshake is already stale, so it cannot disturb a working tunnel');
   // Re-pointing the peer is preferred to cycling the interface: the interface is our only way in.
   ok(/resolveip/.test(s), 'it re-resolves the endpoint hostname');

@@ -80,7 +80,8 @@ import { demoGate, registerDemo, registerShapeExport, startDemoTraffic, DEMO_INF
 import { populateDemo } from './lib/demodata.js';
 import { addressKey, unitFromAddress } from './lib/address.js';
 import { PLATFORMS, platformOf, capMap, capsFor, driverFor, guessPlatform, assertContactable } from './lib/drivers/index.js';
-import { sshExec } from './lib/sshexec.js';
+import { sshExec, setFallbackCredentials, fallbackStatus } from './lib/sshexec.js';
+import { defaultKeyPath, loadKey, generateKey, isPublicKey } from './lib/mgmtkey.js';
 import { probeDevice } from './lib/probe.js';
 
 // HTTP(S) JSON request with a timeout; https tolerates self-signed certs (RouterOS). Returns {status, body}.
@@ -280,8 +281,14 @@ const TECH_CREDS = ['tech_username','tech_password'];
 const ALL_CREDS = [...NOC_CREDS, ...TECH_CREDS];
 
 function audit(req, action, target, details='') {
+  // Router-originated events (provisioning fetch/ack/miss) pass a synthetic { user: { email } } with no
+  // role. role() then returned undefined, the insert threw, and every caller wraps audit in a
+  // try/catch — so for its whole life the platform silently recorded NO provisioning events at all.
+  // Measured 2026-12-08: zero provision_* rows while nginx showed the fetches and acks. Default the
+  // role and coerce details so the insert cannot fail on shape.
+  const r = (req && req.user && req.user.role) || (req && req.user && String(req.user.email || '').startsWith('router:') ? 'router' : 'system');
   db.prepare('INSERT INTO audit_log (actor, role, action, target, details) VALUES (?,?,?,?,?)')
-    .run((req.user && req.user.email) || 'system', role(req), action, target, details);
+    .run((req && req.user && req.user.email) || 'system', r, String(action), String(target), String(details ?? ''));
 }
 
 // ---- auth: login / logout (no session required) ----
@@ -552,6 +559,32 @@ function fleetLanDefaults() {
 }
 
 
+// ---- management SSH key: the server's own way into every router when passwords fail ----
+const MGMT_KEY_PATH = process.env.MGMT_SSH_KEY || defaultKeyPath(process.env.DB_PATH || join(__dirname, 'data.db'));
+let mgmtKey = null;
+function refreshSshFallbacks() {
+  try { mgmtKey = loadKey(MGMT_KEY_PATH); } catch (e) { console.warn('management SSH key unreadable:', e.message); mgmtKey = null; }
+  if (mgmtKey && getSetting('mgmt_ssh_pubkey') !== mgmtKey.publicKey) setSetting('mgmt_ssh_pubkey', mgmtKey.publicKey);
+  setFallbackCredentials({ privateKey: mgmtKey ? mgmtKey.privateKey : null, password: getSetting('prov_admin_password') || null });
+}
+refreshSshFallbacks();
+// Generating is explicit, not automatic at boot: every router carries the public half, so a key that
+// silently changed on a restart would lock the server out of the whole fleet. Replacing one keeps the
+// old pair as *.previous on disk.
+app.post('/api/settings/mgmt-ssh-key/generate', requireAdmin, async (req, res) => {
+  const replacing = !!mgmtKey;
+  if (replacing && !(req.body && req.body.confirm === 'replace')) {
+    return res.status(409).json({ error: 'A management key already exists and routers trust it. Replacing it locks the server out of any router that has not been given the new key. Send confirm="replace" to proceed.' });
+  }
+  try {
+    const k = await generateKey(MGMT_KEY_PATH, 'netinv-management@' + (getSetting('public_base_url') || 'server').replace(/^https?:\/\//, '').replace(/[^\w.-]/g, ''));
+    setSetting('mgmt_ssh_pubkey', k.publicKey);
+    refreshSshFallbacks();
+    audit(req, 'edit', 'settings', replacing ? 'replaced management SSH key' : 'generated management SSH key');
+    res.json({ ok: true, public_key: k.publicKey, replaced: replacing });
+  } catch (e) { res.status(500).json({ error: 'Could not generate the key: ' + e.message }); }
+});
+
 app.get('/api/settings', requireNoc, (req, res) => {
   res.json({
     time_zone: getSetting('time_zone') || '',
@@ -586,6 +619,10 @@ app.get('/api/settings', requireNoc, (req, res) => {
     has_smtp_pass: !!getSetting('smtp_pass'),
     has_provision_token: !!getSetting('provision_token'),
     has_prov_admin_password: !!getSetting('prov_admin_password'),
+    // The management SSH key. Public half shown so it can be checked against a router's
+    // authorized_keys; the private half never leaves the server's disk.
+    mgmt_ssh_pubkey: getSetting('mgmt_ssh_pubkey') || '',
+    mgmt_ssh_fallbacks: fallbackStatus(),
     has_prov_wifi_password: !!getSetting('prov_wifi_password'),
     has_zt_api_token: !!getSetting('zt_api_token'),
     has_wg_server_priv: !!getSetting('wg_server_priv'),
@@ -651,7 +688,7 @@ app.put('/api/settings', requireNoc, (req, res) => {
   if (b.stripe_secret) setSetting('stripe_secret', String(b.stripe_secret).trim());
   if (b.stripe_webhook_secret) setSetting('stripe_webhook_secret', String(b.stripe_webhook_secret).trim());
   if (b.allow_auto_enroll !== undefined) setSetting('allow_auto_enroll', b.allow_auto_enroll ? '1' : '0');
-  if (b.prov_admin_password) setSetting('prov_admin_password', String(b.prov_admin_password));
+  if (b.prov_admin_password) { setSetting('prov_admin_password', String(b.prov_admin_password)); refreshSshFallbacks(); }
   if (b.prov_wifi_password) setSetting('prov_wifi_password', String(b.prov_wifi_password));
   // omnichannel messaging config
   for (const k of ['twilio_sid', 'twilio_sms_from', 'twilio_wa_from', 'twilio_messaging_service_sid', 'twilio_rcs_fallback_from', 'telnyx_sms_from', 'telnyx_wa_from', 'telnyx_profile', 'imap_host', 'imap_port', 'imap_user', 'imessage_bridge_url']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
