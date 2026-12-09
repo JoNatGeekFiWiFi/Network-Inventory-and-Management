@@ -682,11 +682,17 @@ export default function registerNetwork(app, ctx) {
   // units already in the field; it works the same but leaves the token in the access log.
   const provGuard = createGuard();
   ctx.provisionGuard = provGuard;
-  const notifyTo = () => getSetting('access_notify_email') || getSetting('mail_from') || '';
+  // Same recipient and transport as onboarding notices. mailSafe is SMTP-only and on this server does
+  // nothing (no SMTP; mail goes through the Google service account), and access_notify_email/mail_from
+  // are not set there either — the first version of these alerts would have reached nobody.
+  const notifyTo = () => getSetting('onboard_notify_email') || getSetting('access_notify_email') || getSetting('mail_from') || '';
   const provNotice = (subject, lines) => {
     const to = notifyTo();
-    if (!to || !ctx.mailSafe) return;
-    ctx.mailSafe({ to, subject: '[netinv] ' + subject, text: lines.filter(Boolean).join('\n') });
+    if (!to) { console.warn('provisioning alert not sent (no recipient):', subject); return; }
+    const send = ctx.sendMailBest || ctx.sendMail;
+    if (!send) return;
+    Promise.resolve(send({ to, subject: '[netinv] ' + subject, text: lines.filter(Boolean).join('\n'), purpose: 'other' }))
+      .catch((e) => console.warn('provisioning alert failed:', e.message));
   };
   const routerActor = (serial) => ({ user: { email: 'router:' + serial, role: 'router' } });
   const ipOf = (req) => { try { return ctx.clientIp ? ctx.clientIp(req) : req.ip; } catch { return req.ip; } };
