@@ -20,6 +20,13 @@ OUTDIR=/mnt/netinv-data/firmware
 WORK=/tmp/imgbuild-$TAG
 
 [ -f "$BASE" ] || { echo "FATAL: base image not found: $BASE"; exit 1; }
+# The vendor base must be the exact file we qualified. A wrong or tampered base builds cleanly and
+# flashes cleanly, so check it before anything else. The expected hash comes from BASE_SHA256 or a
+# sidecar file next to the base (<base>.sha256, first field).
+WANT="${BASE_SHA256:-$( [ -f "$BASE.sha256" ] && awk '{print $1; exit}' "$BASE.sha256" )}"
+[ -n "$WANT" ] || { echo "FATAL: no expected sha256 for the base (set BASE_SHA256 or create $BASE.sha256)"; exit 1; }
+GOT=$(sha256sum "$BASE" | awk '{print $1}')
+[ "$GOT" = "$WANT" ] || { echo "FATAL: base image sha256 $GOT does not match the expected $WANT"; exit 1; }
 [ -f "$BS" ]   || { echo "FATAL: bootstrap not found: $BS"; exit 1; }
 
 # The bootstrap must be a clean shell script: it is sourced by busybox, and a syntax error there
@@ -82,4 +89,10 @@ if [ "$HAD_BS" = "0" ] && [ "$AFTER" != "$((BEFORE + 1))" ]; then
   echo "FATAL: expected exactly one new entry, got $BEFORE -> $AFTER"; exit 1
 fi
 echo "bootstrap sha256: $(sha256sum "$BS" | awk '{print $1}')"
+# Two people repacking the same base with different squashfs tools get different bytes. Record the
+# tool alongside the hashes so an image can be reproduced, or its difference explained.
+echo "base sha256: $GOT"
+echo "mksquashfs: $(mksquashfs -version 2>&1 | head -1)"
+{ echo "tag=$TAG"; echo "image_sha256=$SHA"; echo "base_sha256=$GOT"; echo "bootstrap_sha256=$(sha256sum "$BS" | awk '{print $1}')";
+  echo "mksquashfs=$(mksquashfs -version 2>&1 | head -1)"; echo "built=$(date -u +%FT%TZ)"; } > "$OUTDIR/netinv-$TAG.manifest"
 rm -f /tmp/vroot-$TAG; rm -rf /tmp/vchk-$TAG
