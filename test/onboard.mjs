@@ -35,6 +35,10 @@ ok(/SELECT \* FROM devices WHERE serial=\? COLLATE NOCASE/.test(SRC),
    'lookup is by serial, case-insensitively');
 ok(/if \(!d\) \{/.test(SRC), 'a device is only created when the serial is unknown');
 ok(/already in inventory/.test(SRC), 'and a re-run reports that rather than duplicating');
+ok(/Spark ' \+ d\.id/.test(SRC), 'a new unit with no name is Spark plus its device id');
+ok(/requestedName/.test(SRC), 'an explicit name is kept, and a re-run does not rename');
+ok(/platform=openwrt/.test(SRC) || /'openwrt', 'routeros'/.test(SRC),
+   'the platform sent by the router is stored, so stage 2 is not a RouterOS script');
 ok(/contains\(subnet, `\$\{addr\}\/32`\)/.test(SRC),
    'an existing still-valid overlay address is kept, not renumbered');
 
@@ -86,6 +90,15 @@ ok(SH.indexOf('/provision/onboard') < SH.indexOf('/etc/netinv/fetch.sh'),
    'it enrolls BEFORE fetching config — a unit fetching first gets a 404 and cannot retry');
 ok(/rm -f \/etc\/netinv\/done/.test(SH),
    'it clears the done marker, because onboarding is an explicit request to reapply');
+ok(/platform=openwrt/.test(SH), 'it tells the platform this is OpenWrt');
+ok(SH.indexOf('[ -x /etc/netinv/fetch.sh ]') < SH.indexOf('sysupgrade -n'),
+   'it only reaches the flash on the stock-firmware branch');
+ok(SH.indexOf('sysupgrade -T') < SH.indexOf('sysupgrade -n'),
+   'it validates the image with sysupgrade -T before flashing');
+ok(/image_sha256/.test(SH) && /sha256sum/.test(SH),
+   'it checks the image hash the platform reported before flashing');
+ok(/provision\/firmware/.test(SH) && /--post-data "token=\$TOKEN"/.test(SH),
+   'the image download sends the token in the body, not the URL');
 ok(/cannot reach \$BASE/.test(SH), 'it fails loudly when the platform is unreachable');
 ok(/FATAL/.test(SH), 'and every failure path is loud rather than silent');
 

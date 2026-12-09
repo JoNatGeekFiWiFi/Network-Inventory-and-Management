@@ -7,13 +7,15 @@
 // proves itself or the whole run is reported as failed. A partial success that looks like success
 // is worse than a clean failure, because nobody goes back to check.
 //
-// Deliberately NOT here: pushing firmware. system.sysupgrade exists on these units and is
+// Deliberately NOT here: the server pushing firmware. system.sysupgrade exists on these units and is
 // unwired on purpose (lib/drivers/index.js explains why: a firmware push that fails at a
-// customer's house is not recoverable remotely). Re-imaging happens out of band; this endpoint
-// reports which image a unit should be on so a mismatch is visible rather than silent.
+// customer's house is not recoverable remotely). Firmware push is out of band. The enroll script
+// a person runs from a root SSH session may flash a stock unit itself, because that person is
+// standing there. A unit that already has our bootstrap is never re-flashed by that script.
 import { wgKeypair } from '../wg.js';
 import express from 'express';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { nextFreeAddress, hubAddress, contains } from '../lib/ipam.js';
 import { createHub } from '../lib/wghub.js';
 
@@ -159,14 +161,26 @@ export default function registerOnboard(app, ctx) {
     // ---- 1. inventory ---------------------------------------------------------------------
     let d = db.prepare('SELECT * FROM devices WHERE serial=? COLLATE NOCASE').get(serial);
     let created = false;
+    // The router one-liner sends platform=openwrt. Anything else is ignored rather than stored:
+    // an unset platform is treated as RouterOS later, and a wrong value would hand an OpenWrt
+    // unit a RouterOS script.
+    const askedPlatform = String(b.platform || '').trim().toLowerCase();
+    const platform = ['openwrt', 'routeros'].includes(askedPlatform) ? askedPlatform : null;
     if (!d) {
       const mid = b.model
         ? (db.prepare("SELECT id FROM device_models WHERE model=? COLLATE NOCASE OR (manufacturer||' '||model)=? COLLATE NOCASE").get(b.model, b.model) || {}).id || null
         : null;
-      const name = String(b.name || b.model || 'Router ' + serial);
-      const info = db.prepare(`INSERT INTO devices (name, model_id, serial, mac, status, management_mode, online, enroll_pending, enrolled_at)
-        VALUES (?,?,?,?,?,?,0,1,datetime('now'))`).run(name, mid, serial, b.mac || null, 'In stock', 'platform');
+      // No name yet: the customer name is set when the unit is assigned. Until then it is
+      // "Spark <device id>" so a bench full of new routers is distinguishable. An explicit name
+      // (the staff door) is kept as given.
+      const requestedName = String(b.name || '').trim();
+      const info = db.prepare(`INSERT INTO devices (name, model_id, serial, mac, status, management_mode, platform, online, enroll_pending, enrolled_at)
+        VALUES (?,?,?,?,?,?,?,0,1,datetime('now'))`).run(requestedName || 'Spark', mid, serial, b.mac || null, 'In stock', 'platform', platform);
       d = db.prepare('SELECT * FROM devices WHERE id=?').get(info.lastInsertRowid);
+      if (!requestedName) {
+        db.prepare('UPDATE devices SET name=? WHERE id=?').run('Spark ' + d.id, d.id);
+        d = db.prepare('SELECT * FROM devices WHERE id=?').get(d.id);
+      }
       created = true;
       audit(actor, 'create', 'device#' + d.id, `${serial} via onboard`);
       step('added to inventory', true, `device#${d.id} ${d.name}`);
@@ -175,6 +189,12 @@ export default function registerOnboard(app, ctx) {
         step('added to inventory', false, 'device is archived');
         const r = await sendResult({ ok: false, device: d, serial, steps, detail: 'archived device' });
         return res.status(409).json({ ok: false, steps, emailed: r.to, error: 'device is archived' });
+      }
+      // A re-run must not rename a unit. The customer name, once set, stays.
+      // A missing platform can be filled in (older rows predate the column being set here).
+      if (platform && !d.platform) {
+        db.prepare('UPDATE devices SET platform=? WHERE id=?').run(platform, d.id);
+        d = db.prepare('SELECT * FROM devices WHERE id=?').get(d.id);
       }
       step('already in inventory', true, `device#${d.id} ${d.name}`);
     }
@@ -222,14 +242,20 @@ export default function registerOnboard(app, ctx) {
 
     // ---- 4. what the unit should be running ------------------------------------------------
     // Reported, not performed. See the header: firmware push is out of band by design.
-    const wantImage = getSetting('fleet_image_tag') || '';
-    step('image target', true, wantImage ? `unit should run ${wantImage}` : 'no fleet image tag set');
+    const image = fleetImageInfo();
+    step('image target', !image.error, image.sha256
+      ? `${image.tag || 'file'} ${image.bytes} bytes`
+      : (image.error || (image.tag ? `tag ${image.tag} but the file is not on disk` : 'no fleet image tag set')));
 
     const ok = steps.every(s => s.ok);
     const r = await sendResult({ ok, device: d, serial, steps, address: addr, detail: created ? 'new enrollment' : 're-run' });
 
     res.status(ok ? 200 : 502).json({
       ok, device: { id: d.id, name: d.name, serial: d.serial }, address: addr,
+      // The script checks this before flashing a stock unit. Empty means "do not flash".
+      image_tag: image.tag || null,
+      image_sha256: image.sha256 || null,
+      image_bytes: image.bytes || 0,
       next: ok
         ? 'Unit will fetch its configuration on next boot (or when /etc/netinv/fetch.sh runs). Watch for the ack in the provision log.'
         : 'Not provisioned. See steps.',
@@ -252,6 +278,39 @@ export default function registerOnboard(app, ctx) {
    * Serving the script rather than asking a technician to paste 50 lines is the whole point: the
    * command is short enough to type and identical on every unit.
    */
+  /**
+   * The image a stock unit should flash itself with.
+   *
+   * Path comes only from settings, never from the request. Tag is a filename fragment
+   * (`v11` → `/mnt/netinv-data/firmware/netinv-v11.bin`); an explicit fleet_image_file overrides it.
+   * A `..` in either is refused. The hash is what the enroll script checks before it flashes.
+   */
+  function fleetImageInfo() {
+    const tag = String(getSetting('fleet_image_tag') || '').trim();
+    const explicit = String(getSetting('fleet_image_file') || '').trim();
+    if (explicit.includes('..') || explicit.includes('\0') || (tag && !/^[A-Za-z0-9._-]+$/.test(tag))) {
+      return { tag, file: '', sha256: '', bytes: 0, error: 'fleet image setting is not a plain filename' };
+    }
+    const file = explicit || (tag ? `/mnt/netinv-data/firmware/netinv-${tag}.bin` : '');
+    if (!file || !existsSync(file)) return { tag, file, sha256: '', bytes: 0 };
+    const buf = readFileSync(file);
+    return { tag, file, sha256: createHash('sha256').update(buf).digest('hex'), bytes: buf.length };
+  }
+
+  // The image itself. Token in the POST body, same as config fetch, so it does not land in the
+  // access log. The server never tells a unit to flash; the enroll script downloads this only
+  // when the person at the keyboard is onboarding a stock unit.
+  app.post('/provision/firmware', express.urlencoded({ extended: false, limit: '4kb' }), (req, res) => {
+    if (!provAuth(req)) return res.status(403).type('text/plain').send('# forbidden');
+    const image = fleetImageInfo();
+    if (image.error || !image.file || !image.sha256) return res.status(404).type('text/plain').send('# no fleet image');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', statSync(image.file).size);
+    res.setHeader('X-Netinv-Sha256', image.sha256);
+    res.setHeader('Cache-Control', 'no-store');
+    createReadStream(image.file).pipe(res);
+  });
+
   app.get('/enroll.sh', (req, res) => {
     if (!provAuth(req)) return res.status(403).type('text/plain').send('# forbidden');
     let body;

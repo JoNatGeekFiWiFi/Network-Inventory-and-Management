@@ -5,9 +5,10 @@
 # inventory, allocates its WireGuard overlay address, adds the peer to the hub, and emails a
 # success or failure notice to whoever is configured to receive them.
 #
-# What this deliberately does NOT do: flash firmware. Re-imaging is out of band (see
-# docs/firmware-builds.md); a push that goes wrong at a customer's house is not recoverable
-# remotely. The platform reports which image the unit should be running.
+# On a STOCK unit (our fetch script is not installed) it then downloads the current fleet image
+# and flashes without keeping vendor settings. That only happens because a person is at this SSH
+# session. A unit that already runs our bootstrap is not re-flashed — it just fetches its
+# configuration. The server never pushes a flash on its own.
 #
 # Usage, pasted into a router shell:
 #   sh /tmp/netinv-enroll.sh
@@ -47,8 +48,11 @@ fi
 # --- enroll -----------------------------------------------------------------------------------
 # --post-data with urlencoded fields: the platform reads the same fields from query or body, and a
 # POST keeps the serial out of access logs where a customer might see it.
+# Model strings contain spaces ("GL.iNet GL-XE3000"). Encode the few characters that would
+# break the form body; serial and MAC never have them.
+enc() { printf '%s' "$1" | sed 's/%/%25/g; s/ /%20/g; s/+/%2B/g; s/&/%26/g'; }
 RESP=$(uclient-fetch -q -O - \
-  --post-data "serial=$SERIAL&mac=$MAC&model=$MODEL" \
+  --post-data "serial=$SERIAL&mac=$(enc "$MAC")&model=$(enc "$MODEL")&platform=openwrt" \
   "$BASE/provision/onboard?token=$TOKEN" 2>/dev/null) || {
     log "FATAL: enrollment request failed"
     exit 1
@@ -60,15 +64,42 @@ case "$RESP" in
   *) log "FATAL: platform reported failure (see the response above)"; exit 1 ;;
 esac
 
-# --- apply the configuration ------------------------------------------------------------------
-# Now that the platform knows this unit and has given it an overlay address, fetch and apply.
-# Clear the done marker first: onboarding is explicitly a request to (re)apply, so a stale marker
-# from an earlier run must not short-circuit this.
-rm -f /etc/netinv/done
+# --- already our image: fetch config. stock: flash, then the bootstrap does the rest ---------
+# Order: enroll already happened above. Fetching before enroll gets a 404.
+# Never flash a unit that already has our bootstrap. A factory-reset of our image recreates
+# fetch.sh on its own; re-running this command there must not wipe it.
 if [ -x /etc/netinv/fetch.sh ]; then
+  rm -f /etc/netinv/done
   sh /etc/netinv/fetch.sh || log "configuration fetch did not complete; it will retry"
 else
-  log "no /etc/netinv/fetch.sh on this unit — it is not an image we built; enroll only"
+  SHA=$(printf '%s' "$RESP" | sed -n 's/.*"image_sha256":"\([a-f0-9][a-f0-9]*\)".*/\1/p')
+  if [ -z "$SHA" ]; then
+    log "FATAL: enrolled, but no fleet image is published. Not flashing."
+    exit 1
+  fi
+  log "stock firmware — downloading fleet image"
+  rm -f /tmp/netinv-flash.bin
+  uclient-fetch -q -O /tmp/netinv-flash.bin \
+    --post-data "token=$TOKEN" \
+    "$BASE/provision/firmware" || {
+      log "FATAL: image download failed"
+      exit 1
+    }
+  GOT=$(sha256sum /tmp/netinv-flash.bin | awk '{print $1}')
+  if [ "$GOT" != "$SHA" ]; then
+    log "FATAL: image hash mismatch (got $GOT)"
+    rm -f /tmp/netinv-flash.bin
+    exit 1
+  fi
+  # Validate before writing. A rejected image must not be handed to a real upgrade.
+  sysupgrade -T /tmp/netinv-flash.bin || {
+    log "FATAL: image rejected by sysupgrade -T"
+    exit 1
+  }
+  log "flashing now. This SSH session will drop. After reboot the unit provisions itself as the Spark name from the response above."
+  sysupgrade -n /tmp/netinv-flash.bin
+  log "FATAL: sysupgrade returned without rebooting"
+  exit 1
 fi
 
 # --- report ----------------------------------------------------------------------------------

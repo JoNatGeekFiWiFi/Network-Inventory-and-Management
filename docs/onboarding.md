@@ -19,17 +19,26 @@ uclient-fetch -q -O - 'https://management.geekitek.com/enroll.sh?token=<TOKEN>' 
    the LAN MAC as fallback — the *same* derivation the ROM bootstrap uses. Two different ids for
    one router would mean two inventory rows and two overlay addresses.
 2. **Enroll.** `POST /provision/onboard` — creates the inventory device, allocates a WireGuard
-   address, generates a keypair, adds the peer to the hub.
-3. **Apply.** Clears `/etc/netinv/done`, then runs `/etc/netinv/fetch.sh` to fetch and apply the
-   generated configuration. Order matters: fetching before enrolling gets a 404 with nothing to
-   retry with.
-4. **Report.** The platform emails success or failure; the unit prints its overlay address.
+   address, generates a keypair, adds the peer to the hub. With no name given, the device is
+   named `Spark <id>` (Spark 81, Spark 82, …). The customer name is set later, when the unit is
+   assigned. A re-run never renames. The script sends `platform=openwrt`; without that, an unset
+   platform is treated as RouterOS and the unit would be handed the wrong configuration.
+3. **Image, only if this is stock firmware.** If `/etc/netinv/fetch.sh` is missing, the script
+   downloads `POST /provision/firmware` (token in the body), checks the sha256 from the enroll
+   response, runs `sysupgrade -T`, then `sysupgrade -n`. The SSH session drops. After reboot the
+   baked bootstrap fetches the configuration on its own. A unit that already has our bootstrap
+   is not re-flashed; it clears `/etc/netinv/done` and runs `fetch.sh` instead.
+4. **Report.** The platform emails success or failure; the unit prints the enroll response,
+   including the Spark name, before a stock unit flashes.
 
-## Why firmware is not pushed
+## Why the server does not push firmware
 
-Deliberately out of band. A failed flash at a customer's house is not recoverable remotely — it
-needs a truck roll. The endpoint reports which image a unit *should* be on (`fleet_image_tag`)
-so a mismatch is visible, and stops there. Re-imaging is `docs/firmware-builds.md`.
+A failed flash at a customer's house is not recoverable remotely — it needs a truck roll. The
+server never invokes sysupgrade. The flash above only happens because a person is in a root SSH
+session on a stock unit and ran this command. `fleet_image_tag` (for example `v11`) selects
+`/mnt/netinv-data/firmware/netinv-<tag>.bin` on the management server. `fleet_image_file`
+overrides that path. If neither points at a real file, a stock unit enrolls and then stops,
+rather than flashing something it did not check.
 
 ## Honesty rules this enforces
 
