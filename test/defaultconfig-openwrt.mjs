@@ -186,5 +186,17 @@ const SETTINGS = {
   ok(!/uci\s+(set|delete|add)\s+network\.wan\b/.test(plain), 'and does not touch the WAN interface either');
 }
 
+// ---- clock -------------------------------------------------------------------------------
+// The panel name and the POSIX rule are different fields. Phoenix has no DST.
+{
+  const s = buildOpenWrt(SPARK, MODEL, SETTINGS).configuration.text;
+  ok(/uci set system\.@system\[0\]\.zonename='America\/Phoenix'/.test(s), 'blank timezone still sets America/Phoenix on the panel');
+  ok(/uci set system\.@system\[0\]\.timezone='MST7'/.test(s), 'and the clock rule is a fixed MST offset, not a DST rule');
+  ok(!/timezone='America\/Phoenix'/.test(s), 'the panel name is not written into the POSIX field');
+  ok(/\/etc\/init\.d\/system reload/.test(s), 'the clock is reloaded, not left for the next reboot');
+  const denver = buildOpenWrt(SPARK, MODEL, { ...SETTINGS, timezone: 'America/Denver' }).configuration.text;
+  ok(/zonename='America\/Denver'/.test(denver) && /timezone='MST7MDT,M3\.2\.0,M11\.1\.0'/.test(denver), 'an explicit zone replaces the Phoenix default');
+}
+
 console.log(`RESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
