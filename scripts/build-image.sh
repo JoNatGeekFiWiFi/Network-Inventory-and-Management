@@ -50,7 +50,8 @@ unsquashfs -q -d rootfs "$ROOT" >/dev/null
 
 echo "[2/6] installing bootstrap"
 BEFORE=$(unsquashfs -l "$ROOT" 2>/dev/null | grep -c . || true)
-mkdir -p rootfs/etc/netinv
+# No /etc/netinv in ROM any more: the bootstrap creates it before writing into it. It used to be made
+# here, which hid a bug (the bootstrap wrote there before creating it) and added a second entry.
 # When building on a base that already carries a bootstrap (e.g. the previous release), this is a
 # replace rather than an add, so the entry count stays the same. Both are valid; the check below
 # verifies the CONTENT, which is what actually matters.
