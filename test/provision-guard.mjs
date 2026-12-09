@@ -49,6 +49,8 @@ const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m);
   const lim = g.decide({ serial: 'S2', tunnel: { known: true, live: false } });
   ok(!lim.allow && lim.status === 429, `more than ${MAX_SERVES_PER_HOUR} serves an hour for one serial is refused`);
   ok(g.decide({ serial: 'S3', tunnel: { known: true, live: false } }).allow, 'the limit is per serial');
+  ok(g.shouldNotify('S4', 'refused') && !g.shouldNotify('S4', 'refused'), 'refusal emails: at most one per serial per hour (a unit retries every 5 min)');
+  ok(g.shouldNotify('S4', 'served') && g.shouldNotify('S4', 'served'), 'every serve is still emailed');
 }
 
 // ---- 2. the SSH fallback chain ----------------------------------------------------------------------
@@ -85,6 +87,7 @@ const ok = (c, m) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m);
   let threw = false; try { bootstrapScript({ baseUrl: 'https://a.test', token: 't', sshPubKeys: ['ssh-ed25519 AAAA"; reboot; "'] }); } catch { threw = true; }
   ok(threw, 'a malformed key is refused rather than baked into every unit');
   ok(bs.indexOf('mkdir -p /etc/netinv') < bs.indexOf('/etc/netinv/wgwatch.sh'), '/etc/netinv is created before anything is written into it');
+  ok(/echo '\/etc\/netinv\/' >> \/etc\/sysupgrade.conf/.test(bs), 'our state survives a keep-settings firmware upgrade');
   ok(/--post-data="\$POST"/.test(bs) && !/\?token=\$NETINV_TOKEN/.test(bs), 'the config fetch sends the token in a POST body, not the URL');
 
   const settings = settingsFrom((key) => ({ public_base_url: 'https://a.test', provision_token: 'tok', wg_endpoint: 'hub.a.test:51820', mgmt_ssh_pubkey: k.publicKey, prov_admin_password: 'fleet-default-pw' }[key]));

@@ -48,6 +48,7 @@ function run(sc) {
   if (sc.done) writeFileSync(join(etc, 'netinv', 'done'), '');
   if (sc.wantOverlay) writeFileSync(join(etc, 'netinv', 'want-overlay'), '1');
   if (sc.wgLink) writeFileSync(join(st, 'wglink'), '1');
+  if (sc.wgLive) writeFileSync(join(st, 'wglive'), '1');
 
   const S = st;
   const stub = (name, body) => { writeFileSync(join(bin, name), `#!${BUSYBOX} ash\nS=${S}\n${body}\n`); chmodSync(join(bin, name), 0o755); };
@@ -82,6 +83,8 @@ case "$r" in
   *) exit 1 ;;
 esac; exit 0`);
   stub('dd', `cat ${join(root, 'serial')}`);
+  // A live tunnel handshook "now" (real clock: the script compares against date +%s).
+  stub('wg', '[ -f $S/wglive ] && printf "HUBKEY\\t%s\\n" "$(date +%s)"; exit 0');
   writeFileSync(join(etc, 'initd', 'network'), `#!${BUSYBOX} ash\necho "netreload $(cat ${S}/clock)" >> ${S}/events\n`);
   writeFileSync(join(etc, 'initd', 'netinv-provision'), `#!${BUSYBOX} ash\necho "svc $1" >> ${S}/events\n`);
   chmodSync(join(etc, 'initd', 'network'), 0o755); chmodSync(join(etc, 'initd', 'netinv-provision'), 0o755);
@@ -167,6 +170,19 @@ const fetches = (e) => e.events.split('\n').filter((l) => l.startsWith('wget')).
   const e = run({ apn: 'apn_a', routeAt: { apn_a: 0 }, fetch: ['ok-applies'] });
   ok(/svc stop/.test(e.events), 'on success it stops the provisioning service (no "crash loop" on every boot)');
   ok(fetches(e) === 1 && /--post-data=token=TOK/.test(e.events) && !/\?token=/.test(e.events), 'the token goes in the POST body, never the URL');
+}
+
+// 10. A keep-settings upgrade drops the done marker but keeps the tunnel: must not ask again.
+{
+  const e = run({ apn: 'apn_a', routeAt: { apn_a: 0 }, wgLink: true, wgLive: true, fetch: ['refuse', 'refuse', 'refuse'] });
+  ok(fetches(e) === 0 && e.done, 'no done marker but a live tunnel: marks itself provisioned without fetching (v9 asked forever)');
+  ok(/svc stop/.test(e.events), 'and stops its service');
+}
+
+// 11. Tunnel interface present but not handshaking: that is NOT provisioned; it must fetch.
+{
+  const e = run({ apn: 'apn_a', routeAt: { apn_a: 0 }, wgLink: true, wgLive: false, fetch: ['ok-applies'] });
+  ok(fetches(e) === 1 && e.done, 'a tunnel interface with no handshake does not count as managed');
 }
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);

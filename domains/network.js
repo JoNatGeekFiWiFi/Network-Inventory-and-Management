@@ -709,7 +709,7 @@ export default function registerNetwork(app, ctx) {
     const decision = provGuard.decide({ serial, tunnel });
     if (!decision.allow) {
       try { audit(routerActor(serial), 'provision_refused', 'device#' + d.id, `${decision.reason}; from ${ip}`); } catch {}
-      provNotice(`Configuration request REFUSED: ${d.name}`, [`device: ${d.name} (#${d.id})`, `serial: ${serial}`, `from:   ${ip}`, `why:    ${decision.reason}`, '', 'If you are re-provisioning this unit on purpose, arm it from its device page and let it retry.']);
+      if (provGuard.shouldNotify(serial, 'refused')) provNotice(`Configuration request REFUSED: ${d.name}`, [`device: ${d.name} (#${d.id})`, `serial: ${serial}`, `from:   ${ip}`, `why:    ${decision.reason}`, '', 'If you are re-provisioning this unit on purpose, arm it from its device page and let it retry.']);
       return res.status(decision.status || 409).type('text/plain').send('# refused: ' + decision.reason);
     }
     // A RouterOS script sent to an OpenWrt device is worse than nothing, so dispatch by platform.
