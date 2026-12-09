@@ -85,6 +85,14 @@ SHA=$(sha256sum "$OUTDIR/netinv-$TAG.bin" | awk '{print $1}')
 echo "image:  $OUTDIR/netinv-$TAG.bin"
 echo "bytes:  $SIZE"
 echo "sha256: $SHA"
+# The app runs as netinv and serves this file. A root-only mode makes existsSync fail, and enroll
+# then says the image is not on disk and refuses to flash. Measured 2026-12-08 on v11.
+if chgrp netinv "$OUTDIR" "$OUTDIR/netinv-$TAG.bin" 2>/dev/null; then
+  chmod 750 "$OUTDIR"
+  chmod 640 "$OUTDIR/netinv-$TAG.bin"
+else
+  echo "WARN: could not grant netinv read on the image; enroll will not be able to flash it"
+fi
 echo "entries: $BEFORE -> $AFTER (expect +1 for a new bootstrap, +0 when replacing)"
 if [ "$HAD_BS" = "1" ] && [ "$BEFORE" != "$AFTER" ]; then
   echo "FATAL: base already had a bootstrap but the entry count changed"; exit 1
