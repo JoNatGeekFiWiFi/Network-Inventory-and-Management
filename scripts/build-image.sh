@@ -17,7 +17,10 @@ TAG="${1:?usage: build-image.sh <tag> [bootstrap-file]}"
 BS="${2:-/opt/netinv/build/99-netinv}"
 BASE="${BASE_IMAGE:-/mnt/netinv-data/firmware/_base/vendor-xe3000.bin}"
 OUTDIR=/mnt/netinv-data/firmware
-WORK=/tmp/imgbuild-$TAG
+# NOT /tmp: on this host /tmp is a 3.8 G tmpfs, and unpacking a 63 MB image plus repacking a
+# squashfs needs well over 1 GB. Measured: the first v7 build died with "No space left on device"
+# while / had 134 G free. Work on real disk.
+WORK="${WORK_DIR:-/var/tmp/imgbuild-$TAG}"
 
 [ -f "$BASE" ] || { echo "FATAL: base image not found: $BASE"; exit 1; }
 # The vendor base must be the exact file we qualified. A wrong or tampered base builds cleanly and
@@ -66,14 +69,14 @@ cp newroot out/sysupgrade-glinet_gl-xe3000/root
 ( cd out && tar --format=gnu --owner=0 --group=0 --sort=name -cf "$OUTDIR/netinv-$TAG.bin" sysupgrade-glinet_gl-xe3000 )
 
 echo "[5/6] verifying the injected file survived packaging"
-tar -xOf "$OUTDIR/netinv-$TAG.bin" sysupgrade-glinet_gl-xe3000/root > /tmp/vroot-$TAG
-unsquashfs -l /tmp/vroot-$TAG 2>/dev/null | grep -q "etc/uci-defaults/99-netinv" \
+tar -xOf "$OUTDIR/netinv-$TAG.bin" sysupgrade-glinet_gl-xe3000/root > "$WORK"/vroot
+unsquashfs -l "$WORK"/vroot 2>/dev/null | grep -q "etc/uci-defaults/99-netinv" \
   || { echo "FATAL: 99-netinv missing from the packaged image"; exit 1; }
 # It must be byte-identical to what we generated, not a stale copy from the base.
-unsquashfs -q -f -d /tmp/vchk-$TAG /tmp/vroot-$TAG "etc/uci-defaults/99-netinv" >/dev/null 2>&1
-cmp -s "/tmp/vchk-$TAG/etc/uci-defaults/99-netinv" "$BS" \
+unsquashfs -q -f -d "$WORK"/vchk "$WORK"/vroot "etc/uci-defaults/99-netinv" >/dev/null 2>&1
+cmp -s "$WORK/vchk/etc/uci-defaults/99-netinv" "$BS" \
   || { echo "FATAL: packaged bootstrap differs from the one generated"; exit 1; }
-AFTER=$(unsquashfs -l /tmp/vroot-$TAG 2>/dev/null | grep -c . || true)
+AFTER=$(unsquashfs -l "$WORK"/vroot 2>/dev/null | grep -c . || true)
 
 echo "[6/6] done"
 SIZE=$(stat -c %s "$OUTDIR/netinv-$TAG.bin")
@@ -95,4 +98,4 @@ echo "base sha256: $GOT"
 echo "mksquashfs: $(mksquashfs -version 2>&1 | head -1)"
 { echo "tag=$TAG"; echo "image_sha256=$SHA"; echo "base_sha256=$GOT"; echo "bootstrap_sha256=$(sha256sum "$BS" | awk '{print $1}')";
   echo "mksquashfs=$(mksquashfs -version 2>&1 | head -1)"; echo "built=$(date -u +%FT%TZ)"; } > "$OUTDIR/netinv-$TAG.manifest"
-rm -f /tmp/vroot-$TAG; rm -rf /tmp/vchk-$TAG
+rm -f "$WORK/vroot"; rm -rf "$WORK/vchk"
