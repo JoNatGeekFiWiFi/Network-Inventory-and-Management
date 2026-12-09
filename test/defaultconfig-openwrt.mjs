@@ -179,11 +179,14 @@ const SETTINGS = {
   const withPorts = build({ lanPorts: 'eth0,eth1' });
   ok(/add_list network\.@device\[0\]\.ports='eth0'/.test(withPorts), 'eth0 is bridged into the LAN');
   ok(/add_list network\.@device\[0\]\.ports='eth1'/.test(withPorts), 'eth1 is bridged into the LAN');
-  ok(!/uci\s+(set|delete|add)\s+network\.wan\b/.test(withPorts), 'and it never touches network.wan — the safety check refuses that on a cellular unit, and a bridged port cannot be attached by netifd anyway');
+  ok(/uci -q delete network\.wan\.device/.test(withPorts), 'an Ethernet port the vendor still calls WAN is released');
+  ok(/uci set network\.wan\.disabled='1'/.test(withPorts), 'and that Ethernet WAN interface is disabled');
+  ok(!/network\.modem/.test(withPorts), 'the modem interface is not part of that change');
+  ok(checkOpenWrtScript(withPorts, { settings: { lanAddress: '192.168.8.1/24' } }).ok, 'releasing the Ethernet WAN still passes the safety check');
   ok(/\[ -e \/sys\/class\/net\/eth0 \]/.test(withPorts), 'guarded on the port existing');
   const plain = build({});
   ok(!/add_list network\.@device\[0\]\.ports/.test(plain), 'unset leaves the vendor port layout alone');
-  ok(!/uci\s+(set|delete|add)\s+network\.wan\b/.test(plain), 'and does not touch the WAN interface either');
+  ok(!/network\.wan/.test(plain), 'and does not touch the WAN interface either');
 }
 
 // ---- clock -------------------------------------------------------------------------------
