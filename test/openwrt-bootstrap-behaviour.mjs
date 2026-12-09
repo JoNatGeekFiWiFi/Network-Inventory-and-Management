@@ -185,5 +185,12 @@ const fetches = (e) => e.events.split('\n').filter((l) => l.startsWith('wget')).
   ok(fetches(e) === 1 && e.done, 'a tunnel interface with no handshake does not count as managed');
 }
 
+// 12. Finishing turns the vendor cloud off last; the forever-running watch service keeps it off.
+{
+  ok(/finish_ok\(\) \{\n  # Last word[^\n]*\n  netinv_disable_cloud/.test(fetchSrc), 'provisioning turns the vendor cloud off as its last act (v10 left it running after a reset)');
+  const watch = full.split("cat > /etc/netinv/wgwatch.sh <<'NETINV_WGWATCH'\n")[1].split('\nNETINV_WGWATCH\n')[0];
+  ok(/\n  cloud_off\n  trim_log\n  sleep 60/.test(watch), 'and the watch service re-asserts it every minute, forever');
+}
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
