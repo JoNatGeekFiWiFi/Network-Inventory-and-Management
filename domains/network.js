@@ -1,4 +1,5 @@
-import { unmatched } from "../lib/overlay-review.js";
+import { inventoryReview } from "../lib/overlay-review.js";
+import { matchExisting } from "../lib/discovery-enroll.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -12,13 +13,18 @@ import { join, extname } from "node:path";
 import net from "node:net";
 import { r2 } from "../lib/core.js";
 import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
-import { sshExec } from "../lib/sshexec.js";
+import { sshExec, sshAttempt } from "../lib/sshexec.js";
+import { loadBoxKey as loadSecretBoxKey, seal as sealSecret, open as openSecret } from "../lib/secretbox.js";
+import { loadKey, isPublicKey } from "../lib/mgmtkey.js";
 import { createGuard, tokenFrom, tokenMatches, tunnelState } from "../lib/provisionguard.js";
 import { buildForDevice, settingsFrom } from "../lib/defaultconfig/index.js";
 import { fleetDefaults } from "../lib/defaultconfig/fleet.js";
 
 export default function registerNetwork(app, ctx) {
+  // Key material lives beside the database (server.js owns the paths), so a copied data.db cannot
+  // decrypt the fleet credential list or open a router.
   const { db, N, audit, requireNoc, isPriv, role, getSetting, setSetting,
+          MGMT_KEY_PATH, SECRETBOX_PATH,
           restReq, rosHeaders, rosErr, publicDevice, pollDeviceCore,
           UPLOADS_DIR, BACKUPS_DIR, PACKAGES_DIR,
           harvestThreats, pushBlocklistToDevice, activeBlockIps, blocklistMinHits, allowEntries, heldByAllow,
@@ -1011,7 +1017,7 @@ export default function registerNetwork(app, ctx) {
   }
 
   // Fetch from ZeroTier Central with a timeout so a slow/hung call can't stall a request
-  app.get('/api/discovery', requireNoc, async (req, res) => {
+  async function sources() {
     const unavailable = [];
     let peers = [], members = [];
     try {
@@ -1027,9 +1033,237 @@ export default function registerNetwork(app, ctx) {
       if (Array.isArray(list)) members = list;
       else unavailable.push('ZeroTier');
     } catch { unavailable.push('ZeroTier'); }
-    const devices = db.prepare('SELECT wg_public_key, zt_node_id FROM devices WHERE archived_at IS NULL').all();
-    res.set('Cache-Control', 'no-store').json({ unavailable, rows: unmatched(devices, peers, members) });
+    return { peers, members, unavailable };
+  }
+
+  // ---- enrollment: the credential list and the real device operations --------------------------
+
+  // The platform is discovered mid-run, so the key-install closure reads it from here.
+  const platformRef = { value: null };
+
+  const boxKey = () => loadSecretBoxKey(SECRETBOX_PATH);
+  const credsFor = () => db.prepare('SELECT * FROM discovery_creds WHERE enabled=1 ORDER BY sort_order, id').all()
+    .map(r => {
+      let password = '';
+      // A credential that cannot be decrypted is skipped rather than attempted with a wrong
+      // password, which would burn one of the device's allowed failures for no reason.
+      try { password = openSecret(boxKey(), r.secret); } catch { return null; }
+      return { id: r.id, label: r.label, username: r.username, password, platform: r.platform, sort_order: r.sort_order };
+    }).filter(Boolean);
+
+  /** One SSH login with exactly this credential — no platform fallback. */
+  const rawAttempt = (cred, creds, host) => async (c) => sshAttempt({
+    host, username: c.username, password: c.password, timeoutMs: 12000,
+    argv: ['sh', '-c', 'echo netinv-ok'],
   });
+
+  /** Identify the platform and read what the device says about itself. */
+  async function probeHost(cred, host) {
+    const base = { host, username: cred.username, password: cred.password };
+    // MikroTik answers SSH with a RouterOS shell; ask it directly, which needs no HTTP at all.
+    const mtk = await sshAttempt({ ...base, timeoutMs: 12000,
+      argv: ['/system/identity/print', ';', '/system/routerboard/print'] }).catch(() => null);
+    if (mtk && mtk.ok) {
+      const out = String(mtk.stdout || '');
+      if (/routerboard|mikrotik|RouterOS/i.test(out)) {
+        const serial = (out.match(/serial-number:\s*(\S+)/i) || [])[1] || null;
+        const name = (out.match(/name:\s*(\S+)/i) || [])[1] || null;
+        return { ok: true, platform: 'routeros', identity: { serial, name } };
+      }
+    }
+    // OpenWrt: busybox dropbear + ubus.
+    const wrt = await sshAttempt({ ...base, timeoutMs: 12000,
+      argv: ['sh', '-c', 'cat /tmp/sysinfo/model 2>/dev/null; echo; cat /proc/sys/kernel/hostname'] }).catch(() => null);
+    if (wrt && wrt.ok) {
+      const out = String(wrt.stdout || '').trim();
+      if (out) {
+        const [model, name] = out.split('\n');
+        return { ok: true, platform: 'openwrt', identity: { name: name || null, model: model || null } };
+      }
+    }
+    return { ok: false };
+  }
+
+  /** Write the management public key, leaving password access exactly as it was. */
+  async function installKeyFor(platform, host, cred, pub) {
+    if (!pub || !isPublicKey(pub)) return { ok: false, detail: 'no usable management public key' };
+    if (platform === 'openwrt') {
+      const r = await sshAttempt({ host, username: cred.username, password: cred.password, timeoutMs: 15000,
+        argv: ['sh', '-c', KEY_SCRIPT, 'sh', pub] });
+      return r.ok ? { ok: true, detail: String(r.stdout || '').trim() || 'added' } : { ok: false, detail: r.error || 'failed' };
+    }
+    if (platform === 'routeros') {
+      // RouterOS 7.x accepts an inline key. Written through a file rather than key= because the
+      // inline form is not present on every 7.x build, and a half-supported command fails silently.
+      const tmp = '/netinv-' + Math.random().toString(36).slice(2, 10) + '.pub';
+      const cmd = [
+        `/file add name="${tmp}" contents="${pub.replace(/"/g, '')}"`,
+        `:delay 500ms`,
+        `/user ssh-keys import user=${JSON.stringify(cred.username).replace(/"/g, '')} public-key-file="${tmp}"`,
+        `/file remove [find where name="${tmp}"]`,
+      ].join('; ');
+      const r = await sshAttempt({ host, username: cred.username, password: cred.password, timeoutMs: 20000, argv: [cmd] });
+      return r.ok ? { ok: true, detail: 'imported' } : { ok: false, detail: r.error || 'failed' };
+    }
+    return { ok: false, detail: 'unsupported platform' };
+  }
+
+  /** A fresh connection using the KEY ONLY. This is what proves the key landed. */
+  async function keyWorks(host, username) {
+    const key = loadKey(MGMT_KEY_PATH);
+    if (!key) return false;
+    const r = await sshAttempt({ host, username, privateKey: key.privateKey, password: undefined, timeoutMs: 12000,
+      argv: ['sh', '-c', 'echo netinv-key-ok'] }).catch(() => null);
+    return !!(r && r.ok);
+  }
+
+  const enabled = () => getSetting('discovery_import') === 'on';
+  async function review(req, automatic = false) {
+    const { peers, members, unavailable } = await sources();
+    const write = automatic ? enabled() : !!req;
+    if (write) db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = inventoryReview(db, peers, members, write ? id =>
+        audit(req, 'create', 'device#' + id, 'Discovery: unassigned inventory') : null);
+      if (write) db.exec('COMMIT');
+      return { ...result, unavailable, enabled: enabled() };
+    } catch (err) {
+      if (write && db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  app.get('/api/discovery', requireNoc, async (req, res) => {
+    res.set('Cache-Control', 'no-store').json(await review());
+  });
+  app.post('/api/discovery/import', requireNoc, async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Expected enabled flag' });
+    setSetting('discovery_import', req.body.enabled ? 'on' : 'off');
+    audit(req, 'edit', 'discovery', req.body.enabled ? 'Auto-import enabled' : 'Auto-import disabled');
+    res.json(await review(req.body.enabled ? req : null));
+  });
+
+  // ---- credential list --------------------------------------------------------------------------
+  // Passwords go IN and never come back: the list endpoint returns only the label, username and
+  // platform, so a stolen session cannot read the fleet's passwords out of the UI.
+  app.get('/api/discovery/creds', requireNoc, (req, res) => {
+    res.set('Cache-Control', 'no-store').json({
+      creds: db.prepare('SELECT id,label,username,platform,sort_order,enabled,last_ok_at,last_ok_device FROM discovery_creds ORDER BY sort_order,id').all(),
+      enroll: getSetting('discovery_enroll') === 'on',
+    });
+  });
+  app.post('/api/discovery/creds', requireNoc, (req, res) => {
+    const b = req.body || {};
+    const password = String(b.password || '');
+    if (!password) return res.status(400).json({ error: 'A password is required' });
+    const label = String(b.label || '').trim() || 'fleet-' + Date.now().toString(36);
+    const platform = ['routeros', 'openwrt'].includes(b.platform) ? b.platform : null;
+    const username = String(b.username || 'admin').trim() || 'admin';
+    const order = Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : 100;
+    const info = db.prepare('INSERT INTO discovery_creds (label,username,platform,secret,sort_order) VALUES (?,?,?,?,?)')
+      .run(label, username, platform, sealSecret(boxKey(), password), order);
+    audit(req, 'create', 'discovery_cred#' + info.lastInsertRowid, label);
+    res.json({ ok: true, id: info.lastInsertRowid });
+  });
+  // Update in place: the common case here is a new router arriving with a random password, and the
+  // existing entry for it needing a new secret. Deleting and re-adding would lose the sort order and
+  // the last-worked stamp, so editing is its own operation.
+  //
+  // A blank password means "leave the stored one alone": the API never returns passwords, so a form
+  // that showed an empty box would otherwise wipe the secret every time somebody saved a label.
+  app.put('/api/discovery/creds/:id', requireNoc, (req, res) => {
+    const row = db.prepare('SELECT * FROM discovery_creds WHERE id=?').get(req.params.id);
+    if (!row) return res.status(404).json({ error: 'No such credential' });
+    const b = req.body || {};
+    const label = b.label === undefined ? row.label : (String(b.label).trim() || row.label);
+    const username = b.username === undefined ? row.username : (String(b.username).trim() || 'admin');
+    const platform = b.platform === undefined ? row.platform : (['routeros', 'openwrt'].includes(b.platform) ? b.platform : null);
+    const order = Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : row.sort_order;
+    const enabled = b.enabled === undefined ? row.enabled : (b.enabled ? 1 : 0);
+    let secret = row.secret;
+    if (typeof b.password === 'string' && b.password !== '') secret = sealSecret(boxKey(), b.password);
+    db.prepare('UPDATE discovery_creds SET label=?,username=?,platform=?,sort_order=?,enabled=?,secret=? WHERE id=?')
+      .run(label, username, platform, order, enabled, secret, row.id);
+    // Audited without the secret, and noting whether the password changed, so the log answers the
+    // only question that matters later: did somebody rotate this?
+    audit(req, 'edit', 'discovery_cred#' + row.id,
+      label + (typeof b.password === 'string' && b.password !== '' ? ' (password replaced)' : ''));
+    res.json({ ok: true, id: row.id, password_changed: typeof b.password === 'string' && b.password !== '' });
+  });
+  app.delete('/api/discovery/creds/:id', requireNoc, (req, res) => {
+    const row = db.prepare('SELECT label FROM discovery_creds WHERE id=?').get(req.params.id);
+    if (!row) return res.status(404).json({ error: 'No such credential' });
+    db.prepare('DELETE FROM discovery_creds WHERE id=?').run(req.params.id);
+    audit(req, 'delete', 'discovery_cred#' + req.params.id, row.label);
+    res.json({ ok: true });
+  });
+
+  // ---- enroll one discovered device ----------------------------------------------------------
+  // Identify -> authenticate -> install key -> PROVE the key -> file. Each step is reported, and a
+  // device is filed only when all of them passed, so a half-enrolled unit never looks finished.
+  app.post('/api/discovery/enroll', requireNoc, async (req, res) => {
+    const b = req.body || {};
+    const overlay = String(b.overlay || ''), identity = String(b.identity || ''), address = String(b.address || '');
+    if (!overlay || !identity || !/^\d{1,3}(\.\d{1,3}){3}$/.test(address))
+      return res.status(400).json({ error: 'overlay, identity and a plain IPv4 address are required' });
+    const creds = credsFor();
+    if (!creds.length) return res.status(400).json({ error: 'No credentials saved yet' });
+    const pub = (getSetting('mgmt_ssh_pubkey') || '').trim();
+    if (!pub) return res.status(400).json({ error: 'No management SSH key yet: open Settings and generate one first' });
+
+    // The credential is needed to identify the platform, so the first one is used as a probe and
+    // then the runner repeats the ordering properly once it knows what the box is.
+    const { enrollCandidate } = await import('../lib/discovery-runner.js');
+    const candidate = { overlay, identity, address };
+    let matched = null;   // how the device was recognised: ref | identity | address | null (new)
+    const out = await enrollCandidate(candidate, creds, {
+      publicKey: pub,
+      probe: () => probeHost(creds[0], address),
+      attempt: (cred) => rawAttempt(cred, creds, address)(cred),
+      keyInstall: (host, cred, key) => installKeyFor(platformRef.value, host, cred, key),
+      keyProbe: (host, username) => keyWorks(host, username),
+      file: (rec) => {
+        const rows = db.prepare(`SELECT id,discovery_ref,zt_node_id,wg_public_key,mgmt_address,discovery_address
+          FROM devices WHERE archived_at IS NULL`).all();
+        const match = matchExisting({ devices: rows, candidate, identity });
+        matched = match ? match.kind : null;
+
+        if (match && match.kind === 'ref') {
+          // A row this feature created: safe to refresh with what the device just reported.
+          db.prepare(`UPDATE devices SET name=?,platform=?,admin_username=?,admin_password=?,mgmt_overlay=?,discovery_address=? WHERE id=?`)
+            .run(rec.name, rec.platform, rec.admin_username, rec.admin_password, rec.mgmt_overlay, rec.discovery_address, match.id);
+          return match.id;
+        }
+        if (match) {
+          // Already in inventory under another name — a hand-built entry with a site, an account and
+          // ownership. Overwriting those from a login would destroy work and break every reference to
+          // it, so record only what we actually learned: the address we reached it on, and the login
+          // that worked. The row keeps its name, its status and its assignment.
+          db.prepare(`UPDATE devices SET discovery_address=COALESCE(NULLIF(discovery_address,''),?),
+              admin_username=COALESCE(NULLIF(admin_username,''),?), admin_password=COALESCE(NULLIF(admin_password,''),?)
+            WHERE id=?`).run(rec.discovery_address, rec.admin_username, rec.admin_password, match.id);
+          return match.id;
+        }
+        const info = db.prepare(`INSERT INTO devices (name,serial,platform,mgmt_overlay,discovery_ref,discovery_address,admin_username,admin_password,status,online)
+          VALUES (?,?,?,?,?,?,?,?,'In stock',0)`).run(rec.name, rec.serial, rec.platform, rec.mgmt_overlay, rec.discovery_ref, rec.discovery_address, rec.admin_username, rec.admin_password);
+        return info.lastInsertRowid;
+      },
+    });
+
+    // platformRef is how the key-install step learns the platform the probe decided on.
+    if (out.platform) platformRef.value = out.platform;
+    if (out.ok) {
+      db.prepare('UPDATE discovery_creds SET last_ok_at=datetime(\'now\'), last_ok_device=? WHERE id=?')
+        .run(out.record?.name || address, (creds.find(c => c.label === out.label) || {}).id || 0);
+    }
+    audit(req, out.ok ? 'create' : 'edit', 'discovery',
+      `${overlay}:${identity} → ${out.ok ? (matched ? 'key installed on existing device#' : 'enrolled device#') + out.id + ' via ' + out.label : 'FAILED ' + out.outcome}`);
+    res.status(out.ok ? 200 : 502).json({ ...out, matched });
+  });
+
+  setInterval(async () => {
+    try { if (enabled()) await review(null, true); }
+    catch { console.error('Discovery import failed; retrying next cycle'); }
+  }, 600000).unref();
 
   async function ztFetch(path, token, ms = 15000) {
     const ac = new AbortController();

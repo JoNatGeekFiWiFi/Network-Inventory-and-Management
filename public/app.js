@@ -8304,14 +8304,91 @@ async function wgPush(id) {
   } catch (e) { toast(e.message); }
 }
 
-async function renderDiscovery() {
+async function renderDiscovery(enable) {
   if (!isPriv()) return view().innerHTML = '<p>NOC/Admin only.</p>';
-  view().innerHTML = '<div class="head"><h1 style="flex:1">Discovery</h1><button class="btn" onclick="renderDiscovery()">Refresh</button></div><div id="overlayReview">Checking inventory…</div>';
+  if (typeof enable === 'boolean') { try { await api('/discovery/import', { method: 'POST', body: { enabled: enable } }); } catch (e) { toast(e.message); return; } }
+  view().innerHTML = '<div class="head"><h1 style="flex:1">Discovery</h1><button class="btn" onclick="renderDiscovery()">Refresh</button></div><div id="overlayReview">Checking overlays…</div>';
   const panel = $('#overlayReview');
+  let data, meta;
+  try { [data, meta] = await Promise.all([api('/discovery'), api('/discovery/creds')]); }
+  catch { panel.textContent = 'Could not read discovery state. Refresh to retry.'; return; }
+  const { rows, unavailable, enabled, pending, added } = data;
+  const creds = meta.creds || [];
+  const credRows = creds.map(c => `<div class="row"><strong>${esc(c.label)}</strong>
+      <span class="mono">${esc(c.username)}</span><span>${esc(c.platform || 'any platform')}</span>
+      <span class="sec-muted small">${c.enabled ? (c.last_ok_at ? 'last worked ' + esc(c.last_ok_at) : 'never used') : 'disabled'}</span>
+      <input type="password" id="np-${c.id}" placeholder="new password" style="width:150px"/>
+      <button class="btn sm" onclick="editDiscoveryCred(${c.id})">Save</button>
+      <button class="btn sm" onclick="delDiscoveryCred(${c.id})">Remove</button></div>`).join('');
+  const candRows = rows.map(r => `<div class="row rowlink">
+      <strong>${esc(r.overlay)}</strong>
+      <span class="mono" style="overflow-wrap:anywhere;flex:1">${esc(r.address || 'no address')}</span>
+      <button class="btn sm primary" onclick="enrollDiscovery('${esc(r.overlay)}','${esc(r.identity)}','${esc(r.address)}',this)">Enroll</button></div>`).join('');
+  panel.innerHTML = `
+    <div class="card"><div class="hd"><h2>Fleet logins · ${creds.length}</h2></div>
+      <div class="help" style="padding:0 14px 8px">Tried in order against devices found on our overlays, stopping at the first that works.
+        Stored encrypted; a password is never shown again after saving. A lockout or an unreachable device stops the attempt immediately.</div>
+      ${credRows || '<div class="row sec-muted">No logins saved yet.</div>'}
+      <div class="row" style="gap:8px;flex-wrap:wrap;padding:10px 14px">
+        <input id="dcLabel" placeholder="Label (e.g. fleet-standard)" style="width:200px"/>
+        <input id="dcUser" placeholder="Username (admin)" style="width:150px"/>
+        <input id="dcPass" type="password" placeholder="Password" style="width:180px"/>
+        <select id="dcPlat"><option value="">any platform</option><option value="routeros">MikroTik</option><option value="openwrt">OpenWrt</option></select>
+        <button class="btn" onclick="addDiscoveryCred()">Add login</button></div></div>
+
+    <div class="card"><div class="hd"><h2>Ready to assign · ${pending.length}</h2></div>
+      ${pending.map(d => `<a class="row rowlink" href="#/device/${d.id}/edit"><strong>${esc(d.name)}</strong> · Edit and assign</a>`).join('') || '<div class="row sec-muted">Nothing waiting.</div>'}</div>
+
+    <div class="card"><div class="hd"><h2>Found, not yet enrolled · ${rows.length}</h2></div>
+      <div class="help" style="padding:0 14px 8px">Enroll identifies the device, authenticates with the logins above,
+        installs the management SSH key, proves the KEY works on its own, then files it for assignment. Password access is left untouched.</div>
+      ${candRows || '<div class="row sec-muted">Nothing new on either overlay.</div>'}</div>
+
+    <div class="card"><div class="hd"><h2>Automatic import · ${enabled ? 'On' : 'Off'}</h2>
+      <button class="btn ${enabled ? '' : 'primary'}" onclick="renderDiscovery(${!enabled})">${enabled ? 'Turn off' : 'Turn on'}</button></div>
+      <div class="help" style="padding:0 14px 12px">Every 10 minutes, list eligible members as unassigned stock. Discovery only — it never logs in by itself.
+        ${added ? 'Last run added ' + added + '.' : ''}</div>
+      ${unavailable.length ? '<div class="row sec-muted">Unavailable or not configured: ' + esc(unavailable.join(', ')) + '</div>' : ''}</div>`;
+}
+
+async function addDiscoveryCred() {
+  const body = { label: $('#dcLabel').value.trim(), username: $('#dcUser').value.trim() || 'admin',
+    password: $('#dcPass').value, platform: $('#dcPlat').value || null };
+  if (!body.password) return toast('Enter the password');
+  try { await api('/discovery/creds', { method: 'POST', body }); toast('Login saved'); renderDiscovery(); }
+  catch (e) { toast(e.message); }
+}
+
+// Update an entry in place. The password box is deliberately blank: the API never returns stored
+// passwords, so saving with it empty must mean "leave the password as it is".
+async function editDiscoveryCred(id) {
+  const el = $('#np-' + id);
+  const body = {};
+  if (el && el.value) body.password = el.value;
+  if (!body.password) return toast('Type the new password first');
   try {
-    const { rows, unavailable } = await api('/discovery');
-    panel.innerHTML = (unavailable.length ? '<p>Unavailable or not configured: ' + esc(unavailable.join(', ')) + '</p>' : '') +
-      (unavailable.length === 2 ? '' : `<div class="card"><div class="hd"><h2>Not in active inventory · ${rows.length}</h2></div>
-      ${rows.map(r => `<div class="row"><strong>${esc(r.overlay)}</strong><span style="overflow-wrap:anywhere" class="mono">${esc(r.identity)}</span><span>${esc(r.address || 'No address')}</span></div>`).join('')}</div>`);
-  } catch { panel.textContent = 'Could not load discovery. Refresh to retry.'; }
+    await api('/discovery/creds/' + id, { method: 'PUT', body });
+    toast('Password updated');
+    renderDiscovery();
+  } catch (e) { toast(e.message); }
+}
+
+async function delDiscoveryCred(id) {
+  if (!confirm('Remove this login from the list?')) return;
+  try { await api('/discovery/creds/' + id, { method: 'DELETE' }); renderDiscovery(); } catch (e) { toast(e.message); }
+}
+
+async function enrollDiscovery(overlay, identity, address, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Enrolling…'; }
+  try {
+    const r = await api('/discovery/enroll', { method: 'POST', body: { overlay, identity, address } });
+    // Report the step that stopped it, not just "failed" — the operator needs to know whether to
+    // look at credentials, reachability or the key.
+    const bad = (r.steps || []).find(s => !s.ok);
+    toast(r.ok
+      ? (r.matched ? 'Key installed on an existing device (' + r.matched + ' match); its details were kept'
+                   : 'Enrolled and filed for assignment')
+      : 'Not enrolled: ' + (bad ? bad.step + ' — ' + bad.detail : 'unknown'));
+    renderDiscovery();
+  } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = 'Enroll'; } }
 }
