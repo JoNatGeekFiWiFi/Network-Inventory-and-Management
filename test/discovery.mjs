@@ -35,5 +35,34 @@ for (const enabled of [true,false]) {
   const response=await call('/api/discovery/import',{body:{enabled}});
   ok(response.json?.enabled===enabled,'save auto-import '+enabled);
 }
+// ---- credential list API: passwords go in and never come back --------------------------------
+{
+  const empty = await call('/api/discovery/creds');
+  ok(empty.status === 200 && Array.isArray(empty.json.creds), 'operator can list credentials');
+  ok(!JSON.stringify(empty.json).includes('password'), 'the list response has no password field');
+  const noPw = await call('/api/discovery/creds', { body: { label: 'x' } });
+  ok(noPw.status === 400, 'a credential with no password is refused');
+  const added = await call('/api/discovery/creds', { body: { label: 'fleet-A', username: 'admin', password: 'secret-one', platform: 'routeros' } });
+  ok(added.status === 200 && added.json.id > 0, 'a credential is stored');
+  const list = await call('/api/discovery/creds');
+  ok(list.json.creds.some(c => c.label === 'fleet-A' && c.username === 'admin' && c.platform === 'routeros'), 'label, user and platform are readable');
+  ok(!JSON.stringify(list.json).includes('secret-one'), 'THE PASSWORD IS NEVER RETURNED');
+  const bad = await call('/api/discovery/creds', { body: { password: 'p', platform: 'not-a-platform' } });
+  ok(bad.status === 200 && (await call('/api/discovery/creds')).json.creds.every(c => c.platform === null || ['routeros','openwrt'].includes(c.platform)),
+     'an unknown platform is stored as "either" rather than silently accepted');
+  const del = await call('/api/discovery/creds/' + added.json.id, { method: 'DELETE' });
+  ok(del.status === 200, 'a credential can be deleted');
+  ok(!(await call('/api/discovery/creds')).json.creds.some(c => c.id === added.json.id), 'and is gone from the list');
+  ok((await call('/api/discovery/creds/999999', { method: 'DELETE' })).status === 404, 'deleting an unknown credential is a 404');
+}
+
+// ---- enroll guards ---------------------------------------------------------------------------
+{
+  const r1 = await call('/api/discovery/enroll', { body: { overlay: 'ZeroTier' } });
+  ok(r1.status === 400, 'enroll requires overlay, identity and address');
+  const r2 = await call('/api/discovery/enroll', { body: { overlay: 'ZeroTier', identity: 'abc', address: 'not-an-ip' } });
+  ok(r2.status === 400, 'enroll refuses a non-IPv4 address');
+}
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

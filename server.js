@@ -83,6 +83,7 @@ import { addressKey, unitFromAddress } from './lib/address.js';
 import { PLATFORMS, platformOf, capMap, capsFor, driverFor, guessPlatform, assertContactable } from './lib/drivers/index.js';
 import { sshExec, setFallbackCredentials, fallbackStatus } from './lib/sshexec.js';
 import { defaultKeyPath, loadKey, generateKey, isPublicKey } from './lib/mgmtkey.js';
+import { defaultBoxPath } from './lib/secretbox.js';
 import { probeDevice } from './lib/probe.js';
 
 // HTTP(S) JSON request with a timeout; https tolerates self-signed certs (RouterOS). Returns {status, body}.
@@ -573,6 +574,8 @@ function fleetLanDefaults() {
 
 // ---- management SSH key: the server's own way into every router when passwords fail ----
 const MGMT_KEY_PATH = process.env.MGMT_SSH_KEY || defaultKeyPath(process.env.DB_PATH || join(__dirname, 'data.db'));
+// Fleet credential list is sealed with a key beside the database, never inside it.
+const SECRETBOX_PATH = process.env.SECRETBOX_KEY || defaultBoxPath(process.env.DB_PATH || join(__dirname, 'data.db'));
 let mgmtKey = null;
 function refreshSshFallbacks() {
   try { mgmtKey = loadKey(MGMT_KEY_PATH); } catch (e) { console.warn('management SSH key unreadable:', e.message); mgmtKey = null; }
@@ -2413,6 +2416,8 @@ const ctx = {
   // The credential field lists. domains/network.js reveals and masks against these; without them
   // on ctx its /reveal route threw ReferenceError on every call.
   NOC_CREDS, TECH_CREDS, ALL_CREDS,
+  // Key-material paths, so domains never have to guess where secrets live.
+  MGMT_KEY_PATH, SECRETBOX_PATH,
   // The customer portal and the device apps throttle their own logins with these.
   loginThrottle, loginSucceeded,
   createApiToken, clientIp,

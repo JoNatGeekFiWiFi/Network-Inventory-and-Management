@@ -53,6 +53,21 @@ export function migrate() {
   ensure('devices', 'discovery_ref', 'TEXT');
   ensure('devices', 'discovery_address', 'TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_discovery_ref ON devices(discovery_ref)');
+  // Fleet logins used by discovery enrollment, in the order they are offered.
+  //
+  // `secret` is AES-256-GCM ciphertext (lib/secretbox.js); the key lives beside the database, not
+  // in it, so a copy of data.db cannot be used to open every router we own. `label` is the only
+  // field safe to show — it identifies which credential worked without revealing it.
+  db.exec(`CREATE TABLE IF NOT EXISTS discovery_creds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT 'admin',
+    platform TEXT,                      -- routeros | openwrt | NULL (try on either)
+    secret TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_ok_at TEXT, last_ok_device TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')))`);
   ensure('devices', 'wg_public_key', 'TEXT');
   ensure('devices', 'wg_private_key', 'TEXT');
   ensure('devices', 'admin_username', 'TEXT');
