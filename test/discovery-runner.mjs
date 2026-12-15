@@ -110,7 +110,11 @@ function makeDeps(over = {}) {
   ok(r.ok && r.label === 'management-key', 'a device that accepts our key is enrolled with the key');
   ok(attempts === 0, 'and NO password is offered at all', attempts);
   ok(keyTries.join(',') === 'admin', 'the key is tried for admin first and stops there', keyTries);
-  ok(calls.install === 1 && calls.keyProbe === 1, 'the key is still installed and verified independently');
+  // The key opened a connection, so there is nothing to install. An install command run anyway is
+  // pure risk: measured on a unit whose key demonstrably worked, a key-owner presence check
+  // reported "not present" and an import would have been attempted for no reason.
+  ok(calls.install === 0, 'no install command is run when the key already works', calls.install);
+  ok(calls.keyProbe === 1, 'the key is still verified independently');
 }
 {
   // No key anywhere: fall through to the credential list, unchanged.
@@ -124,6 +128,23 @@ function makeDeps(over = {}) {
   const { deps } = makeDeps({ keyTry: async () => { throw new Error('ssh blew up'); } });
   const r = await enrollCandidate(CAND, CREDS, deps);
   ok(r.ok, 'a key probe that throws is treated as "no key", not as a failure');
+}
+
+// ---- a failed install does not fail the run if the key actually works -------------------------
+{
+  const { deps, calls } = makeDeps({
+    keyTry: async () => false,
+    keyInstall: async () => ({ ok: false, detail: 'key-owner check said absent' }),
+  });
+  const r = await enrollCandidate(CAND, CREDS, deps);
+  ok(r.ok, 'an install that reports failure is not fatal when the key login works', r.detail);
+  const inst = r.steps.find(s => s.step === 'install management key');
+  ok(inst.ok && /already present/.test(inst.detail), 'and the step explains that it was already there', inst.detail);
+}
+{
+  const { deps, calls } = makeDeps({ keyTry: async () => false, keyProbe: async () => false, keyInstall: async () => ({ ok: false, detail: 'boom' }) });
+  const r = await enrollCandidate(CAND, CREDS, deps);
+  ok(!r.ok && !calls.record, 'but a failed install AND a failed key login still files nothing');
 }
 
 // ---- the result must not leak a password -----------------------------------------------------
