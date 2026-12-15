@@ -3,6 +3,7 @@
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
 import { contentDisposition } from '../lib/core.js';
 import { blocklistWorker } from "../lib/blocklist-worker.js";
+import { parseCidr } from "../lib/ipam.js";
 import express from "express";
 import { randomUUID, randomBytes } from "node:crypto";
 import { writeFileSync, createReadStream, existsSync, statSync, unlinkSync, copyFileSync } from "node:fs";
@@ -19,7 +20,7 @@ export default function registerNetwork(app, ctx) {
   const { db, N, audit, requireNoc, isPriv, role, getSetting, setSetting,
           restReq, rosHeaders, rosErr, publicDevice, pollDeviceCore,
           UPLOADS_DIR, BACKUPS_DIR, PACKAGES_DIR,
-          harvestThreats, pushBlocklistToDevice, activeBlockIps, blocklistMinHits,
+          harvestThreats, pushBlocklistToDevice, activeBlockIps, blocklistMinHits, allowEntries, heldByAllow,
           TECH_CREDS, ALL_CREDS } = ctx;
 
   function mapLease(l) {
@@ -1608,10 +1609,31 @@ export default function registerNetwork(app, ctx) {
 
   // ---- threat blocklist ----
   app.get('/api/blocklist', requireNoc, (req, res) => {
+    const held = heldByAllow();
+    const heldBy = new Map(held.map(h => [h.ip, h.by]));
     res.json({
       min_hits: blocklistMinHits(),
       list: db.prepare('SELECT * FROM blocklist ORDER BY active DESC, hits DESC, datetime(last_seen) DESC').all()
+        .map(r => heldBy.has(r.ip) ? { ...r, held_by: heldBy.get(r.ip) } : r),
+      allow: db.prepare('SELECT * FROM blocklist_allow ORDER BY ip').all(),
+      held_count: held.length
     });
+  });
+
+  // ---- allowlist: our own addresses that must never be pushed as a block ----
+  app.post('/api/blocklist/allow', requireNoc, (req, res) => {
+    const b = req.body || {};
+    const ip = String(b.ip || '').trim();
+    if (!parseCidr(ip)) return res.status(400).json({ error: 'Enter a valid IPv4 address or CIDR range' });
+    db.prepare('INSERT INTO blocklist_allow (ip,note) VALUES (?,?) ON CONFLICT(ip) DO UPDATE SET note=excluded.note').run(ip, N(b.note, ''));
+    audit(req, 'create', 'blocklist_allow', ip);
+    res.json({ ok: true });
+  });
+  app.delete('/api/blocklist/allow/:id', requireNoc, (req, res) => {
+    const row = db.prepare('SELECT ip FROM blocklist_allow WHERE id=?').get(req.params.id);
+    db.prepare('DELETE FROM blocklist_allow WHERE id=?').run(req.params.id);
+    audit(req, 'delete', 'blocklist_allow', row ? row.ip : '#' + req.params.id);
+    res.json({ ok: true });
   });
   app.put('/api/blocklist/settings', requireNoc, (req, res) => {
     const n = parseInt((req.body || {}).min_hits, 10);

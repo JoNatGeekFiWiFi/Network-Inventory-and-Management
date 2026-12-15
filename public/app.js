@@ -3903,10 +3903,12 @@ async function renderBlocklist() {
   const isBlocked = b => b.active && (b.source === 'manual' || b.hits >= min);
   const blocked = list.filter(isBlocked).length;
   const pending = list.filter(b => b.active && !isBlocked(b)).length;
+  const allow = data.allow || [];
   const rows = list.map(b => {
-    const eff = isBlocked(b);
-    const dot = eff ? 'var(--danger)' : (b.active ? 'var(--warning)' : 'var(--text3)');
+    const eff = isBlocked(b) && !b.held_by;
+    const dot = b.held_by ? 'var(--ok,#3a3)' : (eff ? 'var(--danger)' : (b.active ? 'var(--warning)' : 'var(--text3)'));
     const label = !b.active ? ' <span class="small muted">(disabled)</span>'
+      : b.held_by ? ` <span class="small" style="color:var(--ok,#3a3)">(allowlisted · ${esc(b.held_by)})</span>`
       : (eff ? '' : ' <span class="small" style="color:var(--warning)">(below threshold)</span>');
     return `<div class="row">
     <span class="dot" style="flex:none;background:${dot}"></span>
@@ -3932,6 +3934,10 @@ async function renderBlocklist() {
     </div></div>
     <div class="box"><div style="display:flex;gap:8px"><input id="newip" placeholder="Add IP manually (e.g. 1.2.3.4)" style="flex:1;font-family:var(--mono)"/><button class="btn" onclick="addBlock()"><i class="ti ti-plus"></i> Add</button></div></div>
     <div class="card">${rows || '<div class="row muted">No blocked IPs yet — Scan logs to harvest failed-login attempts.</div>'}</div>
+    <div class="head" style="margin-top:20px"><h2 style="flex:1">Our addresses (never blocked)</h2></div>
+    <div class="box"><div style="display:flex;gap:8px"><input id="allowip" placeholder="Our IP or range (e.g. 5.78.231.2 or 203.0.113.0/24)" style="flex:1;font-family:var(--mono)"/><input id="allownote" placeholder="Note (optional)" style="flex:1"/><button class="btn" onclick="addAllow()"><i class="ti ti-shield-plus"></i> Protect</button></div></div>
+    <div class="card">${allow.map(a => `<div class="row"><span class="dot" style="flex:none;background:var(--ok,#3a3)"></span><div style="flex:1;min-width:0"><div class="mono">${esc(a.ip)}</div><div class="small sec-muted">${esc(a.note || '')}</div></div><button class="btn sm" onclick="delAllow(${a.id})" title="Stop protecting this address"><i class="ti ti-trash"></i> Remove</button></div>`).join('') || '<div class="row muted">No protected addresses yet — add our server and management IPs so a harvested entry can never block the fleet from us.</div>'}</div>
+    <div class="help">Any address or range here is removed from the blocklist before it is pushed, so our own management path can never be dropped across the fleet. Seeded from the WireGuard endpoint on first run; add the rest here.</div>
     <div class="help">Auto-harvested from RouterOS logs (failed logins) every minute, and auto-pushed to all reachable routers whenever the list changes — writing to each router's <span class="mono">netinv-blocklist</span> address-list and ensuring an input-chain drop rule. Use <b>Push to routers</b> to force a sync now.</div>`;
 }
 async function saveMinHits() { const n = parseInt($('#minhits').value, 10); if (!Number.isFinite(n) || n < 1) { toast('Enter a whole number ≥ 1'); return; } try { const r = await api('/blocklist/settings', { method: 'PUT', body: JSON.stringify({ min_hits: n }) }); toast('Threshold saved · ' + r.min_hits + ' hit(s)'); renderBlocklist(); } catch (e) { toast(e.message); } }
@@ -3939,6 +3945,8 @@ async function addBlock() { const ip = $('#newip').value.trim(); if (!ip) return
 async function toggleBlock(id, active) { try { await api('/blocklist/' + id, { method: 'PUT', body: JSON.stringify({ active }) }); renderBlocklist(); } catch (e) { toast(e.message); } }
 async function delBlock(id) { try { await api('/blocklist/' + id, { method: 'DELETE' }); renderBlocklist(); } catch (e) { toast(e.message); } }
 async function scanBlock() { toast('Scanning device logs…'); try { const r = await api('/blocklist/scan', { method: 'POST' }); toast(`Scanned ${r.scanned} device(s) · ${r.total} IPs tracked`); renderBlocklist(); } catch (e) { toast(e.message); } }
+async function addAllow() { const ip = $('#allowip').value.trim(); if (!ip) return; const note = $('#allownote').value.trim(); try { await api('/blocklist/allow', { method: 'POST', body: JSON.stringify({ ip, note }) }); toast('Protected'); renderBlocklist(); } catch (e) { toast(e.message); } }
+async function delAllow(id) { if (!confirm('Stop protecting this address? It could then be blocked if it is harvested or added.')) return; try { await api('/blocklist/allow/' + id, { method: 'DELETE' }); renderBlocklist(); } catch (e) { toast(e.message); } }
 async function pushBlock() {
   if (!confirm('Push the active blocklist to all reachable routers? Updates their netinv-blocklist address-list and ensures a drop rule.')) return;
   toast('Pushing to routers…');
