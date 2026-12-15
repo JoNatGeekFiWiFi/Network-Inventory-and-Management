@@ -1059,30 +1059,38 @@ export default function registerNetwork(app, ctx) {
 
   /** Identify the platform and read what the device says about itself. */
   async function probeHost(cred, host) {
-    const base = { host, username: cred.username, password: cred.password };
-    // MikroTik answers SSH with a RouterOS shell; ask it directly, which needs no HTTP at all.
-    const mtk = await sshAttempt({ ...base, timeoutMs: 12000,
-      argv: ['/system/identity/print', ';', '/system/routerboard/print'] }).catch(() => null);
+    // `auth` is either a password credential or { key: true } for the management key. RouterOS
+    // commands carry spaces, brackets and ';' and its CLI is not a shell, so they go through
+    // rawCommand; shell-quoting them would corrupt the syntax.
+    const auth = cred && cred.key
+      ? { privateKey: (loadKey(MGMT_KEY_PATH) || {}).privateKey, password: undefined, username: cred.username }
+      : { username: cred.username, password: cred.password };
+
+    // RouterOS echoes the command it ran before the result, so the first line is discarded.
+    const mtk = await sshAttempt({ host, ...auth, timeoutMs: 12000,
+      rawCommand: '/system/identity/print; /system/routerboard/print' }).catch(() => null);
     if (mtk && mtk.ok) {
-      const out = String(mtk.stdout || '');
-      if (/routerboard|mikrotik|RouterOS/i.test(out)) {
-        const serial = (out.match(/serial-number:\s*(\S+)/i) || [])[1] || null;
-        const name = (out.match(/name:\s*(\S+)/i) || [])[1] || null;
+      const lines = String(mtk.stdout || '').split(/\r?\n/).slice(1).join('\n');
+      if (/routerboard|RouterOS|name:/i.test(lines)) {
+        const serial = (lines.match(/serial-number:\s*(\S+)/i) || [])[1] || null;
+        const name = (lines.match(/name:\s*(\S+)/i) || [])[1] || null;
         return { ok: true, platform: 'routeros', identity: { serial, name } };
       }
     }
-    // OpenWrt: busybox dropbear + ubus.
-    const wrt = await sshAttempt({ ...base, timeoutMs: 12000,
+
+    // OpenWrt: busybox dropbear, no command echo.
+    const wrt = await sshAttempt({ host, ...auth, timeoutMs: 12000,
       argv: ['sh', '-c', 'cat /tmp/sysinfo/model 2>/dev/null; echo; cat /proc/sys/kernel/hostname'] }).catch(() => null);
     if (wrt && wrt.ok) {
       const out = String(wrt.stdout || '').trim();
-      if (out) {
+      if (out && !/routerboard/i.test(out)) {
         const [model, name] = out.split('\n');
         return { ok: true, platform: 'openwrt', identity: { name: name || null, model: model || null } };
       }
     }
     return { ok: false };
   }
+
 
   /** Write the management public key, leaving password access exactly as it was. */
   async function installKeyFor(platform, host, cred, pub) {
@@ -1093,17 +1101,30 @@ export default function registerNetwork(app, ctx) {
       return r.ok ? { ok: true, detail: String(r.stdout || '').trim() || 'added' } : { ok: false, detail: r.error || 'failed' };
     }
     if (platform === 'routeros') {
-      // RouterOS 7.x accepts an inline key. Written through a file rather than key= because the
-      // inline form is not present on every 7.x build, and a half-supported command fails silently.
-      const tmp = '/netinv-' + Math.random().toString(36).slice(2, 10) + '.pub';
-      const cmd = [
-        `/file add name="${tmp}" contents="${pub.replace(/"/g, '')}"`,
-        `:delay 500ms`,
-        `/user ssh-keys import user=${JSON.stringify(cred.username).replace(/"/g, '')} public-key-file="${tmp}"`,
-        `/file remove [find where name="${tmp}"]`,
-      ].join('; ');
-      const r = await sshAttempt({ host, username: cred.username, password: cred.password, timeoutMs: 20000, argv: [cmd] });
-      return r.ok ? { ok: true, detail: 'imported' } : { ok: false, detail: r.error || 'failed' };
+      const base = cred.key
+        ? { privateKey: (loadKey(MGMT_KEY_PATH) || {}).privateKey, password: undefined }
+        : { password: cred.password };
+      const user = String(cred.username || 'admin');
+
+      // Idempotency first: every sweep re-enrolls, and re-importing a key that is already present
+      // either errors or silently duplicates it. The generator stamps key-owner with a netinv
+      // comment, so its presence is a reliable "already done".
+      const seen = await sshAttempt({ host, ...base, username: user, timeoutMs: 15000,
+        rawCommand: `:put [/user ssh-keys find where key-owner~"netinv"]` }).catch(() => null);
+      if (seen && seen.ok && String(seen.stdout || '').trim().replace(/\r/g, '').length) {
+        return { ok: true, detail: 'already present' };
+      }
+
+      // RouterOS 7.x takes an inline key only on some builds, so write it to a file and import that.
+      // The command is multi-statement and the CLI is not a shell, hence rawCommand.
+      const tmp = 'netinv-' + Math.random().toString(36).slice(2, 10) + '.pub';
+      const body = pub.replace(/"/g, '');
+      const cmd = `/file add name="${tmp}" contents="${body}"; :delay 700ms; `
+        + `/user ssh-keys import user="${user}" public-key-file="${tmp}"; `
+        + `/file remove [find where name="${tmp}"]`;
+      const r = await sshAttempt({ host, ...base, username: user, timeoutMs: 25000, rawCommand: cmd }).catch(e => ({ ok: false, error: e.message }));
+      if (!r.ok) return { ok: false, detail: r.error || 'import failed' };
+      return { ok: true, detail: 'imported' };
     }
     return { ok: false, detail: 'unsupported platform' };
   }
@@ -1217,7 +1238,9 @@ export default function registerNetwork(app, ctx) {
     let matched = null;   // how the device was recognised: ref | identity | address | null (new)
     const out = await enrollCandidate(candidate, creds, {
       publicKey: pub,
-      probe: () => probeHost(creds[0], address),
+      usernames: ['admin', 'root'],
+      keyTry: (host, username) => keyWorks(host, username),
+      probe: (host, keyAuth) => probeHost(keyAuth || creds[0], host),
       attempt: (cred) => rawAttempt(cred, creds, address)(cred),
       keyInstall: (host, cred, key) => installKeyFor(platformRef.value, host, cred, key),
       keyProbe: (host, username) => keyWorks(host, username),
