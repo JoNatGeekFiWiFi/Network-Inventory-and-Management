@@ -25,6 +25,15 @@ ok((await call('/api/discovery/credentials')).json.list.length === 1, 'one crede
   ok(r.status === 200, 'a sweep with no overlay configured still returns 200');
   ok(r.json && r.json.unknown === 0 && r.json.known === 0, 'no members seen when neither overlay is set up'); }
 
+// Page summary + sweep switch.
+{ const r = await call('/api/discovery'); ok(r.status === 200 && r.json.sweep === 'off', 'the automatic sweep starts off');
+  ok(Array.isArray(r.json.devices) && r.json.devices.length === 0, 'nothing waiting for assignment on a fresh install');
+  ok(r.json.credentials === 1, 'page reports how many logins are saved'); }
+{ await call('/api/discovery/sweep', { method: 'PUT', body: { on: true } });
+  ok((await call('/api/discovery')).json.sweep === 'on', 'the sweep can be turned on');
+  await call('/api/discovery/sweep', { method: 'PUT', body: { on: false } });
+  ok((await call('/api/discovery')).json.sweep === 'off', 'and off again'); }
+
 // Re-login routes by device id.
 { const r = await call('/api/devices/999999/relogin'); ok(r.status === 404, 're-login on a missing device is a 404'); }
 

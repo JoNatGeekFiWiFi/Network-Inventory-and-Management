@@ -1171,6 +1171,20 @@ export default function registerNetwork(app, ctx) {
     return { ok: false, reason: r.reason };
   }
 
+  // Page summary: the sweep switch and every unit the sweep filed that is still unassigned.
+  app.get('/api/discovery', requireNoc, (req, res) => {
+    res.json({
+      sweep: getSetting('discovery_sweep') === 'on' ? 'on' : 'off',
+      credentials: db.prepare('SELECT COUNT(*) AS n FROM device_credentials').get().n,
+      devices: db.prepare("SELECT id, name, serial, mac, platform, online, mgmt_overlay, mgmt_address, discovered_at, discovery_note, status FROM devices WHERE archived_at IS NULL AND discovered_at IS NOT NULL AND assigned_type IS NULL ORDER BY datetime(discovered_at) DESC").all(),
+    });
+  });
+  app.put('/api/discovery/sweep', requireNoc, (req, res) => {
+    const on = !!(req.body || {}).on;
+    setSetting('discovery_sweep', on ? 'on' : 'off');
+    audit(req, 'edit', 'discovery', 'sweep ' + (on ? 'on' : 'off'));
+    res.json({ ok: true, sweep: on ? 'on' : 'off' });
+  });
   app.get('/api/discovery/credentials', requireNoc, (req, res) => {
     res.json({ list: db.prepare('SELECT id, username, note, sort, created_at FROM device_credentials ORDER BY sort, id').all() });
   });
