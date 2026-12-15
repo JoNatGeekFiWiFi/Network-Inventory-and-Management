@@ -625,6 +625,7 @@ app.get('/api/settings', requireNoc, (req, res) => {
     mgmt_ssh_fallbacks: fallbackStatus(),
     has_prov_wifi_password: !!getSetting('prov_wifi_password'),
     has_zt_api_token: !!getSetting('zt_api_token'),
+    discovery_sweep: getSetting('discovery_sweep') || 'off',
     has_wg_server_priv: !!getSetting('wg_server_priv'),
     has_stripe_secret: !!getSetting('stripe_secret'),
     has_stripe_webhook_secret: !!getSetting('stripe_webhook_secret'),
@@ -673,7 +674,7 @@ app.put('/api/settings', requireNoc, (req, res) => {
     setSetting('time_zone', tz);
     setBusinessTimeZone(tz);
   }
-  for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at', 'prov_lan_address', 'prov_dns_servers', 'prov_lan_ports']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
+  for (const k of ['zt_network_id', 'wg_endpoint', 'wg_subnet', 'wg_dns', 'backup_upload_base', 'mgmt_overlay_cidr', 'public_base_url', 'prov_wifi_ssid', 'smtp_host', 'smtp_port', 'smtp_user', 'mail_from', 'access_notify_email', 'auto_checkout_at', 'prov_lan_address', 'prov_dns_servers', 'prov_lan_ports', 'discovery_sweep']) if (b[k] !== undefined) setSetting(k, String(b[k]).trim());
   if (b.backup_enable_ssh !== undefined) setSetting('backup_enable_ssh', b.backup_enable_ssh ? '1' : '0');
   if (b.gnss_enable_on_boot !== undefined) setSetting('gnss_enable_on_boot', b.gnss_enable_on_boot ? '1' : '0');
   for (const k of ['invoice_terms', 'recurring_invoice_terms']) if (b[k] !== undefined) setSetting(k, String(b[k])); // multi-line, don't trim internal formatting

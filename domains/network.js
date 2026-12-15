@@ -11,6 +11,7 @@ import net from "node:net";
 import { r2 } from "../lib/core.js";
 import { platformOf, driverFor, can, PLATFORMS, assertContactable } from "../lib/drivers/index.js";
 import { sshExec } from "../lib/sshexec.js";
+import { classifyMembers, enrollable, orderedCredentials, attemptCredentials, enrollmentRecord } from "../lib/device-discovery.js";
 import { createGuard, tokenFrom, tokenMatches, tunnelState } from "../lib/provisionguard.js";
 import { buildForDevice, settingsFrom } from "../lib/defaultconfig/index.js";
 import { fleetDefaults } from "../lib/defaultconfig/fleet.js";
@@ -1076,6 +1077,138 @@ export default function registerNetwork(app, ctx) {
     }
   });
 
+  // ---- overlay discovery + credential recovery ----
+  // Our standard fleet logins, in try-order, as the discovery/recovery policy expects them.
+  const loadCreds = () => orderedCredentials(db.prepare('SELECT username, password, note FROM device_credentials ORDER BY sort, id').all());
+
+  // One login attempt: build a throwaway device for this address+platform+credential and ask the
+  // driver who it is. identity() throws on a rejected or unreachable login; the policy layer reads
+  // the thrown error to decide whether to try the next credential. Transports differ by platform,
+  // so a wrong guess fails fast rather than hanging.
+  async function probeIdentity(host, platform, cred) {
+    const synthetic = {
+      mgmt_address: host, platform,
+      admin_username: cred.username, admin_password: cred.password,
+      mgmt_transport: platform === 'openwrt' ? 'ssh' : 'http',
+    };
+    const driver = await driverFor(synthetic, { sshExec, timeoutMs: 10000 });
+    const id = await driver.identity();
+    return { ok: true, identity: { ...id, platform } };
+  }
+
+  // Pull the current members of both overlays. Each returns [] rather than throwing, so one overlay
+  // being unconfigured never blocks discovery on the other.
+  async function overlayMembers() {
+    let wgPeers = [];
+    try { const s = ctx.wgHubStatus ? await ctx.wgHubStatus() : null; if (s && s.available) wgPeers = s.peers || []; } catch { wgPeers = []; }
+    let ztMembers = [];
+    try {
+      const nwid = getSetting('zt_network_id'), token = getSetting('zt_api_token');
+      if (nwid && token) {
+        const r = await ztFetch(`/network/${nwid}/member`, token);
+        if (r.ok) { let m = await r.json(); ztMembers = Array.isArray(m) ? m : (m && Array.isArray(m.data) ? m.data : []); }
+      }
+    } catch { ztMembers = []; }
+    return { wgPeers, ztMembers };
+  }
+
+  // File a discovered unit as unassigned, or refresh the one we already filed for it. Matched first
+  // on overlay identity (never reused), then on serial/MAC, so a second sweep updates rather than
+  // duplicates. Credentials are stored, never logged.
+  function fileDiscovered(rec) {
+    const existing =
+      (rec.wg_public_key && db.prepare('SELECT id FROM devices WHERE wg_public_key=?').get(rec.wg_public_key)) ||
+      (rec.zt_node_id && db.prepare('SELECT id FROM devices WHERE zt_node_id=?').get(rec.zt_node_id)) ||
+      (rec.serial && db.prepare('SELECT id FROM devices WHERE serial=? AND serial IS NOT NULL').get(rec.serial)) ||
+      (rec.mac && db.prepare('SELECT id FROM devices WHERE mac=? AND mac IS NOT NULL').get(rec.mac)) || null;
+    const note = [rec.model_hint, 'via ' + rec.mgmt_overlay].filter(Boolean).join(' · ');
+    if (existing) {
+      db.prepare("UPDATE devices SET online=?, mgmt_overlay=?, mgmt_address=COALESCE(?,mgmt_address), wg_public_key=COALESCE(?,wg_public_key), zt_node_id=COALESCE(?,zt_node_id), platform=COALESCE(?,platform), admin_username=?, admin_password=? WHERE id=?")
+        .run(rec.online, rec.mgmt_overlay, rec.mgmt_address, rec.wg_public_key, rec.zt_node_id, rec.platform, rec.admin_username, rec.admin_password, existing.id);
+      return { id: existing.id, created: false };
+    }
+    const info = db.prepare("INSERT INTO devices (name, serial, mac, status, online, management_mode, platform, mgmt_overlay, mgmt_address, wg_public_key, zt_node_id, admin_username, admin_password, discovered_at, discovery_note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),?)")
+      .run(rec.name, rec.serial, rec.mac, 'Discovered', rec.online, 'platform', rec.platform, rec.mgmt_overlay, rec.mgmt_address, rec.wg_public_key, rec.zt_node_id, rec.admin_username, rec.admin_password, note);
+    return { id: info.lastInsertRowid, created: true };
+  }
+
+  // A full sweep: who is on the overlays, who is unknown, log into each unknown and file it.
+  async function discoverOverlay({ enroll = true, max = 25 } = {}) {
+    const { wgPeers, ztMembers } = await overlayMembers();
+    const devices = db.prepare("SELECT wg_public_key, zt_node_id FROM devices WHERE archived_at IS NULL").all();
+    const { known, unknown } = classifyMembers({ wgPeers, ztMembers, devices });
+    const creds = loadCreds();
+    const candidates = enrollable(unknown).sort((a, b) => Number(b.online) - Number(a.online)).slice(0, max);
+    const results = [];
+    for (const cand of candidates) {
+      if (!enroll) { results.push({ address: cand.mgmt_address, overlay: cand.overlay, status: 'candidate' }); continue; }
+      if (!creds.length) { results.push({ address: cand.mgmt_address, overlay: cand.overlay, status: 'no-credentials' }); continue; }
+      let done = null;
+      for (const platform of ['openwrt', 'routeros']) {
+        const r = await attemptCredentials(creds, (c) => probeIdentity(cand.mgmt_address, platform, c));
+        if (r.ok) { const filed = fileDiscovered(enrollmentRecord({ ...cand, platform }, r.identity, r.credential)); done = { address: cand.mgmt_address, overlay: cand.overlay, status: filed.created ? 'filed' : 'updated', device_id: filed.id, platform }; break; }
+        if (r.reason !== 'unreachable') { done = { address: cand.mgmt_address, overlay: cand.overlay, status: r.reason }; }
+      }
+      results.push(done || { address: cand.mgmt_address, overlay: cand.overlay, status: 'unreachable' });
+    }
+    return { known: known.length, unknown: unknown.length, candidates: candidates.length, results };
+  }
+  ctx.discoverOverlay = discoverOverlay;
+
+  // Recover a single device whose stored login no longer works: try the credential set, store the
+  // one that authenticates. Never touches an archived device.
+  async function recoverLogin(d) {
+    assertContactable(d);
+    if (!d.mgmt_address) return { ok: false, reason: 'no-address' };
+    const creds = loadCreds();
+    if (!creds.length) return { ok: false, reason: 'no-credentials' };
+    const platform = platformOf(d);
+    const r = await attemptCredentials(creds, (c) => probeIdentity(d.mgmt_address, platform, c));
+    if (r.ok) {
+      db.prepare('UPDATE devices SET admin_username=?, admin_password=? WHERE id=?').run(r.credential.username, r.credential.password, d.id);
+      return { ok: true, username: r.credential.username };
+    }
+    return { ok: false, reason: r.reason };
+  }
+
+  app.get('/api/discovery/credentials', requireNoc, (req, res) => {
+    res.json({ list: db.prepare('SELECT id, username, note, sort, created_at FROM device_credentials ORDER BY sort, id').all() });
+  });
+  app.post('/api/discovery/credentials', requireNoc, (req, res) => {
+    const b = req.body || {};
+    const password = String(b.password == null ? '' : b.password);
+    if (!password) return res.status(400).json({ error: 'A password is required' });
+    const username = String(b.username || 'root').trim() || 'root';
+    const sort = Number.isFinite(Number(b.sort)) ? Number(b.sort) : (db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS n FROM device_credentials').get().n);
+    db.prepare('INSERT INTO device_credentials (username, password, note, sort) VALUES (?,?,?,?)').run(username, password, N(b.note, null), sort);
+    audit(req, 'create', 'device_credential', username); // value never logged
+    res.json({ ok: true });
+  });
+  app.delete('/api/discovery/credentials/:id', requireNoc, (req, res) => {
+    db.prepare('DELETE FROM device_credentials WHERE id=?').run(req.params.id);
+    audit(req, 'delete', 'device_credential', '#' + req.params.id);
+    res.json({ ok: true });
+  });
+  app.post('/api/discovery/scan', requireNoc, async (req, res) => {
+    try {
+      const out = await discoverOverlay({ enroll: (req.body || {}).enroll !== false });
+      audit(req, 'edit', 'discovery', `swept overlays: ${out.unknown} unknown, ${out.results.filter(r => r.status === 'filed').length} filed`);
+      res.json(out);
+    } catch (e) { res.status(502).json({ error: 'Discovery sweep failed: ' + e.message }); }
+  });
+  app.post('/api/devices/:id/relogin', requireNoc, async (req, res) => {
+    const d = db.prepare('SELECT * FROM devices WHERE id=?').get(req.params.id);
+    if (!d) return res.status(404).json({ error: 'No such device' });
+    try {
+      const r = await recoverLogin(d);
+      audit(req, 'edit', 'device#' + d.id, r.ok ? 'login recovered' : 'login recovery failed: ' + r.reason);
+      res.json(r);
+    } catch (e) {
+      if (e.code === 'DEACTIVATED') return res.status(409).json({ error: e.message });
+      res.status(502).json({ error: 'Re-login failed: ' + e.message });
+    }
+  });
+
   // Strip credential values from a device row, replace with has_* flags
 
   // ---- batch config changes (fleet-wide, NOC/Admin) ----
@@ -1604,6 +1737,20 @@ export default function registerNetwork(app, ctx) {
   if (process.env.SAMPLER !== 'off' && process.env.DEMO_MODE !== '1') {
     setInterval(() => { sampleTick().catch(() => {}); }, 60000);
     console.log('Sampler enabled every 60s: traffic, latency, threat harvest + blocklist auto-push + weekly router backups (SAMPLER=off / AUTO_PUSH=off / BACKUPS=off to disable)');
+  }
+
+  // ---- overlay discovery sweep ----
+  // Off by default. The operator turns it on in Settings (discovery_sweep=on) after watching a
+  // manual sweep, because it files device rows on its own. Disabled outright in tests/demo and when
+  // the sampler is off, so a test server never reaches for a real overlay.
+  if (process.env.SAMPLER !== 'off' && process.env.DEMO_MODE !== '1' && process.env.DISCOVERY !== 'off') {
+    let sweeping = false;
+    setInterval(() => {
+      if (sweeping || getSetting('discovery_sweep') !== 'on') return;
+      sweeping = true;
+      discoverOverlay({ enroll: true }).catch(() => {}).finally(() => { sweeping = false; });
+    }, 600000); // every 10 minutes; a reset device reappears on the overlay within one cycle
+    console.log('Overlay discovery sweep available every 10m (enable with discovery_sweep=on; DISCOVERY=off to disable entirely)');
   }
 
   // ---- threat blocklist ----
