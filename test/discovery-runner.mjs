@@ -96,6 +96,36 @@ function makeDeps(over = {}) {
   ok(tried === 2, 'every credential was offered exactly once', tried);
 }
 
+// ---- the management key is tried BEFORE any password -----------------------------------------
+// Measured on RouterOS 7.24.2: a password login to a box that already holds our key HANGS rather
+// than failing fast, which is indistinguishable from an unreachable device and stalls the sweep.
+{
+  let attempts = 0, keyTries = [];
+  const { deps, calls } = makeDeps({
+    keyTry: async (host, u) => { keyTries.push(u); return u === 'admin'; },
+    probe: async () => ({ ok: true, platform: 'routeros', identity: { name: 'POP' } }),
+    attempt: async () => { attempts++; return { ok: true }; },
+  });
+  const r = await enrollCandidate(CAND, CREDS, deps);
+  ok(r.ok && r.label === 'management-key', 'a device that accepts our key is enrolled with the key');
+  ok(attempts === 0, 'and NO password is offered at all', attempts);
+  ok(keyTries.join(',') === 'admin', 'the key is tried for admin first and stops there', keyTries);
+  ok(calls.install === 1 && calls.keyProbe === 1, 'the key is still installed and verified independently');
+}
+{
+  // No key anywhere: fall through to the credential list, unchanged.
+  let attempts = 0;
+  const { deps } = makeDeps({ keyTry: async () => false, attempt: async () => { attempts++; return { ok: true }; } });
+  const r = await enrollCandidate(CAND, CREDS, deps);
+  ok(r.ok && r.label === 'mtk' && attempts >= 1, 'without a key it falls back to the credential list');
+}
+{
+  // A keyTry that throws must not abort enrollment.
+  const { deps } = makeDeps({ keyTry: async () => { throw new Error('ssh blew up'); } });
+  const r = await enrollCandidate(CAND, CREDS, deps);
+  ok(r.ok, 'a key probe that throws is treated as "no key", not as a failure');
+}
+
 // ---- the result must not leak a password -----------------------------------------------------
 {
   const { deps } = makeDeps();
