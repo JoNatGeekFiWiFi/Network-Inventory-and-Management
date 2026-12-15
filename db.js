@@ -52,6 +52,13 @@ export function migrate() {
   ensure('devices', 'zt_node_id', 'TEXT');
   ensure('devices', 'wg_public_key', 'TEXT');
   ensure('devices', 'wg_private_key', 'TEXT');
+  // Our standard fleet logins, tried in order when discovering a new overlay device or recovering a
+  // device whose stored password has drifted. sort gives the operator an explicit try-order.
+  db.exec("CREATE TABLE IF NOT EXISTS device_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL DEFAULT 'root', password TEXT NOT NULL, note TEXT, sort INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+  // Provenance for devices the overlay sweep filed on its own, so staff can tell an auto-discovered
+  // unit from one someone entered, and see the model the probe read before it is assigned a model.
+  ensure('devices', 'discovered_at', 'TEXT');
+  ensure('devices', 'discovery_note', 'TEXT');
   ensure('devices', 'admin_username', 'TEXT');
   ensure('devices', 'interfaces_json', 'TEXT');
   ensure('devices', 'iface_roles_json', 'TEXT');

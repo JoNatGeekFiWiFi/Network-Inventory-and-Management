@@ -95,6 +95,7 @@ function setupHeader() {
   $('#navZt').style.display = isPriv() ? '' : 'none';
   $('#navWg').style.display = isPriv() ? '' : 'none';
   $('#navBlock').style.display = isPriv() ? '' : 'none';
+  if ($('#navDiscovery')) $('#navDiscovery').style.display = isPriv() ? '' : 'none';
   $('#navBatch').style.display = isPriv() ? '' : 'none';
   $('#navAccess').style.display = isPriv() ? '' : 'none';
   $('#navBilling').style.display = isPriv() ? '' : 'none';
@@ -298,6 +299,7 @@ async function route() {
     if (p[0] === 'zerotier') { setNav('zerotier'); return await renderZeroTier(); }
     if (p[0] === 'wireguard') { setNav('wireguard'); return await renderWireGuard(); }
     if (p[0] === 'blocklist') { setNav('blocklist'); return await renderBlocklist(); }
+    if (p[0] === 'discovery') { setNav('discovery'); return await renderDiscovery(); }
     if (p[0] === 'batch' && p[1]) { setNav('batch'); return await renderBatchJob(p[1]); }
     if (p[0] === 'batch') { setNav('batch'); return await renderBatch(); }
     if (p[0] === 'packages') { setNav('packages'); return await renderPackages(); }
@@ -3893,6 +3895,53 @@ function drawZt() {
 function ztAdd(nodeId, nameEnc, ip) { location.hash = `#/device/new?zt=${encodeURIComponent(nodeId)}&name=${nameEnc}&ip=${encodeURIComponent(ip)}`; }
 async function ztSyncAll() { try { const r = await api('/zerotier/sync', { method: 'POST' }); toast(`Synced ${r.updated} of ${r.members}`); renderZeroTier(); } catch (e) { toast(e.message); } }
 function timeAgo(ms) { if (!ms) return 'never'; const s = Math.floor((Date.now() - ms) / 1000); if (s < 60) return s + 's ago'; if (s < 3600) return Math.floor(s / 60) + 'm ago'; if (s < 86400) return Math.floor(s / 3600) + 'h ago'; return Math.floor(s / 86400) + 'd ago'; }
+
+// ---------- Overlay discovery ----------
+async function renderDiscovery() {
+  if (!isPriv()) { view().innerHTML = '<div class="card" style="padding:20px">NOC/Admin only.</div>'; return; }
+  const [data, creds] = await Promise.all([api('/discovery'), api('/discovery/credentials')]);
+  const devs = data.devices || [];
+  const rows = devs.map(d => `<div class="row">
+    <span class="dot" style="flex:none;background:${d.online ? 'var(--ok,#3a3)' : 'var(--text3)'}"></span>
+    <div style="flex:1;min-width:0;cursor:pointer" onclick="location.hash='#/device/${d.id}'"><div>${esc(d.name || 'Discovered device')}</div>
+      <div class="small sec-muted"><span class="mono">${esc(d.mgmt_address || '')}</span> · ${esc(d.mgmt_overlay || '')}${d.platform ? ' · ' + esc(d.platform) : ''}${d.serial ? ' · SN ' + esc(d.serial) : ''}${d.discovery_note ? ' · ' + esc(d.discovery_note) : ''} · found ${esc(d.discovered_at || '')}</div></div>
+    <button class="btn sm" onclick="reloginDevice(${d.id})" title="Try the credential list again on this device"><i class="ti ti-key"></i> Recover login</button>
+    <a class="btn sm primary" href="#/device/${d.id}" title="Open the device to assign it to a customer site or POP"><i class="ti ti-arrow-right"></i> Assign</a></div>`).join('');
+  const credRows = (creds.list || []).map(c => `<div class="row"><div style="flex:1;min-width:0"><div class="mono">${esc(c.username)} · ••••••</div><div class="small sec-muted">${esc(c.note || '')}</div></div>
+    <button class="btn sm" onclick="delDiscoveryCred(${c.id})"><i class="ti ti-trash"></i> Remove</button></div>`).join('');
+  const on = data.sweep === 'on';
+  view().innerHTML = `<div class="head"><h1 style="flex:1">Discovery</h1>
+    <button class="btn" onclick="scanDiscovery(false)" title="List unknown overlay members without logging in"><i class="ti ti-eye"></i> Preview</button>
+    <button class="btn primary" onclick="scanDiscovery(true)" title="Log into unknown overlay members and file them as unassigned"><i class="ti ti-radar"></i> Scan now</button></div>
+    <div class="box"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span>Automatic sweep every 10 minutes:</span> <b style="color:${on ? 'var(--ok,#3a3)' : 'var(--text3)'}">${on ? 'On' : 'Off'}</b>
+      <button class="btn sm" onclick="setDiscoverySweep(${on ? 'false' : 'true'})">${on ? 'Turn off' : 'Turn on'}</button>
+      <span class="small sec-muted">Scans ZeroTier and WireGuard for units not in inventory.</span></div></div>
+    <div id="discResult"></div>
+    <div class="card"><div class="hd"><h2>Waiting for assignment · ${devs.length}</h2></div>${rows || '<div class="row muted">Nothing waiting. Units the scan finds show up here until they are assigned.</div>'}</div>
+    <div class="card"><div class="hd"><h2>Fleet logins · ${(creds.list || []).length}</h2></div>${credRows || '<div class="row muted">No logins yet. The scan needs at least one to log into a new unit.</div>'}
+      <div class="row" style="gap:8px;flex-wrap:wrap"><input id="dcUser" placeholder="Username (root)" style="width:140px"/><input id="dcPass" type="password" autocomplete="new-password" placeholder="Password" style="width:180px"/><input id="dcNote" placeholder="Note (optional)" style="flex:1;min-width:120px"/><button class="btn" onclick="addDiscoveryCred()"><i class="ti ti-plus"></i> Add</button></div></div>
+    <div class="help">Logins are tried in order. Saved passwords are never shown again. An offline unit is tried once and skipped; only a rejected login moves on to the next one.</div>`;
+}
+async function scanDiscovery(enroll) {
+  toast(enroll ? 'Scanning overlays…' : 'Previewing…');
+  try {
+    const r = await api('/discovery/scan', { method: 'POST', body: JSON.stringify({ enroll }) });
+    const label = { filed: 'added', updated: 'updated', candidate: 'not in inventory', unreachable: 'unreachable', 'no-credential-matched': 'no login worked', 'no-credentials': 'no logins saved' };
+    const lines = (r.results || []).map(x => `<div class="row"><span class="mono" style="width:140px">${esc(x.address || '')}</span><span style="width:100px">${esc(x.overlay || '')}</span><span>${esc(label[x.status] || x.status)}</span></div>`).join('');
+    renderDiscovery().then(() => { const el = $('#discResult'); if (el) el.innerHTML = `<div class="card"><div class="hd"><h2>Last scan · ${r.known} known · ${r.unknown} not in inventory</h2></div>${lines || '<div class="row muted">Nothing new on either overlay.</div>'}</div>`; });
+  } catch (e) { toast(e.message); }
+}
+async function setDiscoverySweep(on) { try { await api('/discovery/sweep', { method: 'PUT', body: JSON.stringify({ on }) }); renderDiscovery(); } catch (e) { toast(e.message); } }
+async function reloginDevice(id) {
+  toast('Trying saved logins…');
+  try { const r = await api('/devices/' + id + '/relogin', { method: 'POST', body: '{}' }); toast(r.ok ? 'Login recovered (' + r.username + ')' : 'Not recovered: ' + r.reason); renderDiscovery(); } catch (e) { toast(e.message); }
+}
+async function addDiscoveryCred() {
+  const password = $('#dcPass').value; if (!password) { toast('Enter a password'); return; }
+  try { await api('/discovery/credentials', { method: 'POST', body: JSON.stringify({ username: $('#dcUser').value.trim(), password, note: $('#dcNote').value.trim() }) }); toast('Login saved'); renderDiscovery(); } catch (e) { toast(e.message); }
+}
+async function delDiscoveryCred(id) { if (!confirm('Remove this login from the list?')) return; try { await api('/discovery/credentials/' + id, { method: 'DELETE' }); renderDiscovery(); } catch (e) { toast(e.message); } }
 
 // ---------- Threat blocklist ----------
 async function renderBlocklist() {
