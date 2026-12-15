@@ -1,3 +1,4 @@
+import { unmatched } from "../lib/overlay-review.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -1010,6 +1011,26 @@ export default function registerNetwork(app, ctx) {
   }
 
   // Fetch from ZeroTier Central with a timeout so a slow/hung call can't stall a request
+  app.get('/api/discovery', requireNoc, async (req, res) => {
+    const unavailable = [];
+    let peers = [], members = [];
+    try {
+      const hub = await ctx.wgHubStatus();
+      if (hub?.available && Array.isArray(hub.peers)) peers = hub.peers;
+      else unavailable.push('WireGuard');
+    } catch { unavailable.push('WireGuard'); }
+    try {
+      const id = getSetting('zt_network_id'), token = getSetting('zt_api_token');
+      const r = id && token && await ztFetch(`/network/${id}/member`, token);
+      const data = r?.ok && await r.json();
+      const list = Array.isArray(data) ? data : data?.data;
+      if (Array.isArray(list)) members = list;
+      else unavailable.push('ZeroTier');
+    } catch { unavailable.push('ZeroTier'); }
+    const devices = db.prepare('SELECT wg_public_key, zt_node_id FROM devices WHERE archived_at IS NULL').all();
+    res.set('Cache-Control', 'no-store').json({ unavailable, rows: unmatched(devices, peers, members) });
+  });
+
   async function ztFetch(path, token, ms = 15000) {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), ms);

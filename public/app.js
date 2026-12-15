@@ -95,6 +95,7 @@ function setupHeader() {
   $('#navZt').style.display = isPriv() ? '' : 'none';
   $('#navWg').style.display = isPriv() ? '' : 'none';
   $('#navBlock').style.display = isPriv() ? '' : 'none';
+  if ($('#navDiscovery')) $('#navDiscovery').style.display = isPriv() ? '' : 'none';
   $('#navBatch').style.display = isPriv() ? '' : 'none';
   $('#navAccess').style.display = isPriv() ? '' : 'none';
   $('#navBilling').style.display = isPriv() ? '' : 'none';
@@ -298,6 +299,7 @@ async function route() {
     if (p[0] === 'zerotier') { setNav('zerotier'); return await renderZeroTier(); }
     if (p[0] === 'wireguard') { setNav('wireguard'); return await renderWireGuard(); }
     if (p[0] === 'blocklist') { setNav('blocklist'); return await renderBlocklist(); }
+    if (p[0] === 'discovery') { setNav('discovery'); return await renderDiscovery(); }
     if (p[0] === 'batch' && p[1]) { setNav('batch'); return await renderBatchJob(p[1]); }
     if (p[0] === 'batch') { setNav('batch'); return await renderBatch(); }
     if (p[0] === 'packages') { setNav('packages'); return await renderPackages(); }
@@ -8300,4 +8302,16 @@ async function wgPush(id) {
     alert(`The push did not complete.\n\n${r.error || ''}\n\n`
       + failed.map(s => `${s.step} → HTTP ${s.status}${s.detail ? ': ' + s.detail : ''}`).join('\n'));
   } catch (e) { toast(e.message); }
+}
+
+async function renderDiscovery() {
+  if (!isPriv()) return view().innerHTML = '<p>NOC/Admin only.</p>';
+  view().innerHTML = '<div class="head"><h1 style="flex:1">Discovery</h1><button class="btn" onclick="renderDiscovery()">Refresh</button></div><div id="overlayReview">Checking inventory…</div>';
+  const panel = $('#overlayReview');
+  try {
+    const { rows, unavailable } = await api('/discovery');
+    panel.innerHTML = (unavailable.length ? '<p>Unavailable or not configured: ' + esc(unavailable.join(', ')) + '</p>' : '') +
+      (unavailable.length === 2 ? '' : `<div class="card"><div class="hd"><h2>Not in active inventory · ${rows.length}</h2></div>
+      ${rows.map(r => `<div class="row"><strong>${esc(r.overlay)}</strong><span style="overflow-wrap:anywhere" class="mono">${esc(r.identity)}</span><span>${esc(r.address || 'No address')}</span></div>`).join('')}</div>`);
+  } catch { panel.textContent = 'Could not load discovery. Refresh to retry.'; }
 }
