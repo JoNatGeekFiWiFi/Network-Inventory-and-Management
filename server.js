@@ -2,6 +2,7 @@
 // FIRST import, on purpose: with DEMO_MODE=1 it closes every outbound connection except loopback
 // before any other module is loaded. See lib/demoguard.js.
 import { reconcileRouterOSBlocklist } from './lib/routeros-blocklist.js';
+import { filterBlocklist, normaliseAllow } from './lib/blocklist-allow.js';
 import { DEMO } from './lib/demoguard.js';
 import express from 'express';
 import { pollGps, ensureOpenWrtCompliance } from './lib/openwrt-gps.js';
@@ -137,9 +138,20 @@ const blocklistMinHits = () => {
   const n = parseInt(v, 10);
   return (Number.isFinite(n) && n > 0) ? n : 1;
 };
+// Our own addresses/ranges, never pushed to a router. Read fresh each time so an edit in Settings
+// takes effect on the next push without a restart.
+const allowEntries = () => normaliseAllow(db.prepare('SELECT ip FROM blocklist_allow ORDER BY ip').all().map(r => r.ip));
 const activeBlockIps = () => {
   const min = blocklistMinHits();
-  return db.prepare("SELECT ip FROM blocklist WHERE active=1 AND (source='manual' OR hits>=?) ORDER BY ip").all(min).map(r => r.ip);
+  const raw = db.prepare("SELECT ip FROM blocklist WHERE active=1 AND (source='manual' OR hits>=?) ORDER BY ip").all(min).map(r => r.ip);
+  // Subtract our own allowlist before anything leaves for a router.
+  return filterBlocklist(raw, allowEntries()).ips;
+};
+// What the allowlist is currently holding back, for the UI to show why an IP is not being pushed.
+const heldByAllow = () => {
+  const min = blocklistMinHits();
+  const raw = db.prepare("SELECT ip FROM blocklist WHERE active=1 AND (source='manual' OR hits>=?) ORDER BY ip").all(min).map(r => r.ip);
+  return filterBlocklist(raw, allowEntries()).held;
 };
 /**
  * Failed-login lines in an OpenWrt log: dropbear (SSH) and LuCI/rpcd. Exported shape matches the
@@ -2395,7 +2407,7 @@ const ctx = {
   verifyPassword, parseCookies, hashPassword,
   restReq, rosHeaders, rosErr, publicDevice, pollDeviceCore,
   UPLOADS_DIR, BACKUPS_DIR, PACKAGES_DIR, files, backupFiles,
-  harvestThreats, pushBlocklistToDevice, activeBlockIps, blocklistMinHits,
+  harvestThreats, pushBlocklistToDevice, activeBlockIps, blocklistMinHits, allowEntries, heldByAllow,
   attachmentsFor, deleteAttachmentsFor,
   geocode, normPhone,
   // The credential field lists. domains/network.js reveals and masks against these; without them

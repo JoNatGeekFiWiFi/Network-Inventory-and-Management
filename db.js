@@ -126,6 +126,21 @@ export function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS dev_latency (device_id INTEGER, ts TEXT, ms REAL)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_lat ON dev_latency(device_id, ts)');
   db.exec("CREATE TABLE IF NOT EXISTS blocklist (id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT UNIQUE NOT NULL, reason TEXT, hits INTEGER DEFAULT 1, source TEXT, active INTEGER DEFAULT 1, first_seen TEXT DEFAULT (datetime('now')), last_seen TEXT DEFAULT (datetime('now')))");
+  // Our own addresses/ranges, subtracted from the blocklist before it is pushed so a harvested or
+  // hand-entered entry can never DROP our own management path across the whole fleet. ip may be a
+  // single IPv4 or a CIDR range.
+  db.exec("CREATE TABLE IF NOT EXISTS blocklist_allow (id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT UNIQUE NOT NULL, note TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+  // First-run seed: protect our own WireGuard hub endpoint from the moment the table exists, so the
+  // very first harvest can never push a block for the address the fleet reaches us on. Only if the
+  // operator has set a plain-IPv4 endpoint, and only when the allowlist is otherwise empty (so a
+  // later deliberate deletion is respected).
+  if (!db.prepare('SELECT 1 FROM blocklist_allow LIMIT 1').get()) {
+    const ep = (db.prepare("SELECT value FROM settings WHERE key='wg_endpoint'").get() || {}).value || '';
+    const host = String(ep).trim().replace(/:\d+$/, '');
+    if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host) && host.split('.').every(o => Number(o) <= 255)) {
+      db.prepare("INSERT OR IGNORE INTO blocklist_allow (ip,note) VALUES (?,?)").run(host, 'WireGuard hub endpoint (auto-seeded)');
+    }
+  }
   // Customer entity between Account and Site
   db.exec("CREATE TABLE IF NOT EXISTS customers (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, status TEXT DEFAULT 'Active', notes TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
   ensure('sites', 'customer_id', 'INTEGER');
