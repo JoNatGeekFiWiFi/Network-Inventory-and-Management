@@ -50,6 +50,9 @@ export function migrate() {
   ensure('accounts', 'portal_password', 'TEXT');
   ensure('accounts', 'security_questions', 'TEXT');
   ensure('devices', 'zt_node_id', 'TEXT');
+  ensure('devices', 'discovery_ref', 'TEXT');
+  ensure('devices', 'discovery_address', 'TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_discovery_ref ON devices(discovery_ref)');
   ensure('devices', 'wg_public_key', 'TEXT');
   ensure('devices', 'wg_private_key', 'TEXT');
   ensure('devices', 'admin_username', 'TEXT');

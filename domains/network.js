@@ -1,4 +1,4 @@
-import { unmatched } from "../lib/overlay-review.js";
+import { inventoryReview } from "../lib/overlay-review.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -1011,7 +1011,7 @@ export default function registerNetwork(app, ctx) {
   }
 
   // Fetch from ZeroTier Central with a timeout so a slow/hung call can't stall a request
-  app.get('/api/discovery', requireNoc, async (req, res) => {
+  async function sources() {
     const unavailable = [];
     let peers = [], members = [];
     try {
@@ -1027,9 +1027,37 @@ export default function registerNetwork(app, ctx) {
       if (Array.isArray(list)) members = list;
       else unavailable.push('ZeroTier');
     } catch { unavailable.push('ZeroTier'); }
-    const devices = db.prepare('SELECT wg_public_key, zt_node_id FROM devices WHERE archived_at IS NULL').all();
-    res.set('Cache-Control', 'no-store').json({ unavailable, rows: unmatched(devices, peers, members) });
+    return { peers, members, unavailable };
+  }
+
+  const enabled = () => getSetting('discovery_import') === 'on';
+  async function review(req, automatic = false) {
+    const { peers, members, unavailable } = await sources();
+    const write = automatic ? enabled() : !!req;
+    if (write) db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = inventoryReview(db, peers, members, write ? id =>
+        audit(req, 'create', 'device#' + id, 'Discovery: unassigned inventory') : null);
+      if (write) db.exec('COMMIT');
+      return { ...result, unavailable, enabled: enabled() };
+    } catch (err) {
+      if (write && db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  app.get('/api/discovery', requireNoc, async (req, res) => {
+    res.set('Cache-Control', 'no-store').json(await review());
   });
+  app.post('/api/discovery/import', requireNoc, async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Expected enabled flag' });
+    setSetting('discovery_import', req.body.enabled ? 'on' : 'off');
+    audit(req, 'edit', 'discovery', req.body.enabled ? 'Auto-import enabled' : 'Auto-import disabled');
+    res.json(await review(req.body.enabled ? req : null));
+  });
+  setInterval(async () => {
+    try { if (enabled()) await review(null, true); }
+    catch { console.error('Discovery import failed; retrying next cycle'); }
+  }, 600000).unref();
 
   async function ztFetch(path, token, ms = 15000) {
     const ac = new AbortController();

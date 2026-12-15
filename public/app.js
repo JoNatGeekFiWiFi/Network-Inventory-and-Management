@@ -8304,14 +8304,22 @@ async function wgPush(id) {
   } catch (e) { toast(e.message); }
 }
 
-async function renderDiscovery() {
+async function renderDiscovery(enable) {
   if (!isPriv()) return view().innerHTML = '<p>NOC/Admin only.</p>';
   view().innerHTML = '<div class="head"><h1 style="flex:1">Discovery</h1><button class="btn" onclick="renderDiscovery()">Refresh</button></div><div id="overlayReview">Checking inventory…</div>';
   const panel = $('#overlayReview');
   try {
-    const { rows, unavailable } = await api('/discovery');
-    panel.innerHTML = (unavailable.length ? '<p>Unavailable or not configured: ' + esc(unavailable.join(', ')) + '</p>' : '') +
-      (unavailable.length === 2 ? '' : `<div class="card"><div class="hd"><h2>Not in active inventory · ${rows.length}</h2></div>
-      ${rows.map(r => `<div class="row"><strong>${esc(r.overlay)}</strong><span style="overflow-wrap:anywhere" class="mono">${esc(r.identity)}</span><span>${esc(r.address || 'No address')}</span></div>`).join('')}</div>`);
-  } catch { panel.textContent = 'Could not load discovery. Refresh to retry.'; }
+    const { rows, unavailable, enabled, pending, added } = typeof enable === 'boolean'
+      ? await api('/discovery/import', { method: 'POST', body: { enabled: enable } })
+      : await api('/discovery');
+    panel.innerHTML = `<div class="card"><div class="hd"><h2>Automatic inventory import · ${enabled ? 'On' : 'Off'}</h2>
+      <button class="btn primary" onclick="renderDiscovery(${!enabled})">${enabled ? 'Turn off' : 'Enable and import now'}</button></div>
+      <p>Every 10 minutes, add eligible overlay members as unassigned, in-stock hardware. No device logins. Verify the device and address before enabling management.</p>
+      ${added ? '<p>Added ' + added + ' to inventory.</p>' : ''}
+      ${unavailable.length ? '<p>Unavailable or not configured: ' + esc(unavailable.join(', ')) + '</p>' : ''}</div>
+      <div class="card"><div class="hd"><h2>Ready to assign · ${pending.length}</h2></div>
+      ${pending.map(d => `<a class="row rowlink" href="#/device/${d.id}/edit"><strong>${esc(d.name)}</strong> · Edit and assign</a>`).join('')}</div>
+      <div class="card"><div class="hd"><h2>Awaiting import · ${rows.length}</h2></div>
+      ${rows.map(r => `<div class="row"><strong>${esc(r.overlay)}</strong><span style="overflow-wrap:anywhere" class="mono">${esc(r.identity)}</span><span>${esc(r.address)}</span></div>`).join('')}</div>`;
+  } catch { panel.textContent = 'Could not complete discovery. Refresh to check import status.'; }
 }
