@@ -1,5 +1,5 @@
 // Enrollment policy: the rules that keep automated login from locking us out of our own fleet.
-import { tryCredentials, shouldTryNext, platformPlan, verifyEnrollment, enrollmentRecord, OUTCOME }
+import { tryCredentials, shouldTryNext, platformPlan, verifyEnrollment, enrollmentRecord, matchExisting, OUTCOME }
   from '../lib/discovery-enroll.js';
 let pass = 0, fail = 0;
 const ok = (c, m, x) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m, c ? '' : (x ?? '')); };
@@ -99,6 +99,30 @@ const C = [
 {
   const rec = enrollmentRecord({ candidate: { overlay: 'WireGuard', identity: 'k', address: '10.0.0.5' }, identity: null, platform: 'routeros' });
   ok(/MikroTik/.test(rec.name) && rec.serial === null, 'an unidentified device still gets a usable placeholder name');
+}
+
+
+// ---- do not duplicate the existing fleet ------------------------------------------------------
+// Every device that predates this feature has no discovery_ref, so matching on the ref alone would
+// create a second row for the same router.
+{
+  const CAND = { overlay: 'ZeroTier', identity: 'abcdef0123', address: '10.241.9.9' };
+  const rows = [
+    { id: 8, zt_node_id: 'abcdef0123', mgmt_address: '10.241.9.9' },   // pre-existing, no ref
+    { id: 74, discovery_ref: 'WireGuard:k1', wg_public_key: 'k1' },
+  ];
+  ok(matchExisting({ devices: rows, candidate: CAND })?.id === 8, 'a device already in inventory matches by overlay identity');
+  ok(matchExisting({ devices: rows, candidate: CAND }).kind === 'identity', 'and is reported as an identity match, not a refresh');
+  ok(matchExisting({ devices: rows, candidate: { overlay: 'WireGuard', identity: 'k1', address: '10.0.0.1' } }).kind === 'ref',
+     'a row this feature created is a ref match, safe to refresh');
+  ok(matchExisting({ devices: rows, candidate: { overlay: 'ZeroTier', identity: 'ffffffff00', address: '10.241.9.9' } }).kind === 'address',
+     'an unknown identity at a known address still matches, on the weakest grounds');
+  ok(matchExisting({ devices: rows, candidate: { overlay: 'ZeroTier', identity: 'ffffffff00', address: '10.241.9.250' } }) === null,
+     'a genuinely new device matches nothing');
+  ok(matchExisting({ devices: [], candidate: CAND }) === null, 'an empty inventory matches nothing');
+  ok(matchExisting({ devices: null, candidate: CAND }) === null, 'a missing inventory is handled, not crashed');
+  // Case must not decide identity: ZeroTier node ids come back upper-case from some API versions.
+  ok(matchExisting({ devices: [{ id: 3, zt_node_id: 'ABCDEF0123' }], candidate: CAND })?.id === 3, 'node-id matching ignores case');
 }
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);

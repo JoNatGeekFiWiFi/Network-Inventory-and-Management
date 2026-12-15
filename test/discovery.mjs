@@ -64,5 +64,28 @@ for (const enabled of [true,false]) {
   ok(r2.status === 400, 'enroll refuses a non-IPv4 address');
 }
 
+
+// ---- updating a credential in place ----------------------------------------------------------
+// New routers arrive with random passwords, so the same entry has to be editable without losing its
+// place in the try-order or its history.
+{
+  const made = await call('/api/discovery/creds', { body: { label: 'bench', username: 'admin', password: 'first-pw', platform: 'routeros', sort_order: 5 } });
+  const id = made.json.id;
+  const upd = await call('/api/discovery/creds/' + id, { method: 'PUT', body: { password: 'second-pw' } });
+  ok(upd.status === 200 && upd.json.password_changed === true, 'a password can be replaced');
+  const after = (await call('/api/discovery/creds')).json.creds.find(c => c.id === id);
+  ok(after && after.label === 'bench' && after.sort_order === 5 && after.platform === 'routeros',
+     'replacing the password keeps the label, order and platform');
+  ok(!JSON.stringify((await call('/api/discovery/creds')).json).includes('second-pw'), 'the new password is not returned either');
+  const blank = await call('/api/discovery/creds/' + id, { method: 'PUT', body: { label: 'renamed', password: '' } });
+  ok(blank.status === 200 && blank.json.password_changed === false, 'a blank password means "leave it alone"');
+  ok((await call('/api/discovery/creds')).json.creds.find(c => c.id === id).label === 'renamed', 'and other fields still update');
+  const disabled = await call('/api/discovery/creds/' + id, { method: 'PUT', body: { enabled: false } });
+  ok(disabled.status === 200, 'an entry can be disabled without deleting it');
+  ok((await call('/api/discovery/creds/' + id, { method: 'PUT', body: {} })).status === 200, 'an empty update is harmless');
+  ok((await call('/api/discovery/creds/999999', { method: 'PUT', body: { label: 'x' } })).status === 404, 'updating an unknown credential is a 404');
+  await call('/api/discovery/creds/' + id, { method: 'DELETE' });
+}
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

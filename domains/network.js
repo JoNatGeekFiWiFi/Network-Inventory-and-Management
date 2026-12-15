@@ -1,4 +1,5 @@
 import { inventoryReview } from "../lib/overlay-review.js";
+import { matchExisting } from "../lib/discovery-enroll.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -1163,6 +1164,31 @@ export default function registerNetwork(app, ctx) {
     audit(req, 'create', 'discovery_cred#' + info.lastInsertRowid, label);
     res.json({ ok: true, id: info.lastInsertRowid });
   });
+  // Update in place: the common case here is a new router arriving with a random password, and the
+  // existing entry for it needing a new secret. Deleting and re-adding would lose the sort order and
+  // the last-worked stamp, so editing is its own operation.
+  //
+  // A blank password means "leave the stored one alone": the API never returns passwords, so a form
+  // that showed an empty box would otherwise wipe the secret every time somebody saved a label.
+  app.put('/api/discovery/creds/:id', requireNoc, (req, res) => {
+    const row = db.prepare('SELECT * FROM discovery_creds WHERE id=?').get(req.params.id);
+    if (!row) return res.status(404).json({ error: 'No such credential' });
+    const b = req.body || {};
+    const label = b.label === undefined ? row.label : (String(b.label).trim() || row.label);
+    const username = b.username === undefined ? row.username : (String(b.username).trim() || 'admin');
+    const platform = b.platform === undefined ? row.platform : (['routeros', 'openwrt'].includes(b.platform) ? b.platform : null);
+    const order = Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : row.sort_order;
+    const enabled = b.enabled === undefined ? row.enabled : (b.enabled ? 1 : 0);
+    let secret = row.secret;
+    if (typeof b.password === 'string' && b.password !== '') secret = sealSecret(boxKey(), b.password);
+    db.prepare('UPDATE discovery_creds SET label=?,username=?,platform=?,sort_order=?,enabled=?,secret=? WHERE id=?')
+      .run(label, username, platform, order, enabled, secret, row.id);
+    // Audited without the secret, and noting whether the password changed, so the log answers the
+    // only question that matters later: did somebody rotate this?
+    audit(req, 'edit', 'discovery_cred#' + row.id,
+      label + (typeof b.password === 'string' && b.password !== '' ? ' (password replaced)' : ''));
+    res.json({ ok: true, id: row.id, password_changed: typeof b.password === 'string' && b.password !== '' });
+  });
   app.delete('/api/discovery/creds/:id', requireNoc, (req, res) => {
     const row = db.prepare('SELECT label FROM discovery_creds WHERE id=?').get(req.params.id);
     if (!row) return res.status(404).json({ error: 'No such credential' });
@@ -1188,6 +1214,7 @@ export default function registerNetwork(app, ctx) {
     // then the runner repeats the ordering properly once it knows what the box is.
     const { enrollCandidate } = await import('../lib/discovery-runner.js');
     const candidate = { overlay, identity, address };
+    let matched = null;   // how the device was recognised: ref | identity | address | null (new)
     const out = await enrollCandidate(candidate, creds, {
       publicKey: pub,
       probe: () => probeHost(creds[0], address),
@@ -1195,11 +1222,26 @@ export default function registerNetwork(app, ctx) {
       keyInstall: (host, cred, key) => installKeyFor(platformRef.value, host, cred, key),
       keyProbe: (host, username) => keyWorks(host, username),
       file: (rec) => {
-        const existing = db.prepare('SELECT id FROM devices WHERE discovery_ref=?').get(rec.discovery_ref);
-        if (existing) {
+        const rows = db.prepare(`SELECT id,discovery_ref,zt_node_id,wg_public_key,mgmt_address,discovery_address
+          FROM devices WHERE archived_at IS NULL`).all();
+        const match = matchExisting({ devices: rows, candidate, identity });
+        matched = match ? match.kind : null;
+
+        if (match && match.kind === 'ref') {
+          // A row this feature created: safe to refresh with what the device just reported.
           db.prepare(`UPDATE devices SET name=?,platform=?,admin_username=?,admin_password=?,mgmt_overlay=?,discovery_address=? WHERE id=?`)
-            .run(rec.name, rec.platform, rec.admin_username, rec.admin_password, rec.mgmt_overlay, rec.discovery_address, existing.id);
-          return existing.id;
+            .run(rec.name, rec.platform, rec.admin_username, rec.admin_password, rec.mgmt_overlay, rec.discovery_address, match.id);
+          return match.id;
+        }
+        if (match) {
+          // Already in inventory under another name — a hand-built entry with a site, an account and
+          // ownership. Overwriting those from a login would destroy work and break every reference to
+          // it, so record only what we actually learned: the address we reached it on, and the login
+          // that worked. The row keeps its name, its status and its assignment.
+          db.prepare(`UPDATE devices SET discovery_address=COALESCE(NULLIF(discovery_address,''),?),
+              admin_username=COALESCE(NULLIF(admin_username,''),?), admin_password=COALESCE(NULLIF(admin_password,''),?)
+            WHERE id=?`).run(rec.discovery_address, rec.admin_username, rec.admin_password, match.id);
+          return match.id;
         }
         const info = db.prepare(`INSERT INTO devices (name,serial,platform,mgmt_overlay,discovery_ref,discovery_address,admin_username,admin_password,status,online)
           VALUES (?,?,?,?,?,?,?,?,'In stock',0)`).run(rec.name, rec.serial, rec.platform, rec.mgmt_overlay, rec.discovery_ref, rec.discovery_address, rec.admin_username, rec.admin_password);
@@ -1214,8 +1256,8 @@ export default function registerNetwork(app, ctx) {
         .run(out.record?.name || address, (creds.find(c => c.label === out.label) || {}).id || 0);
     }
     audit(req, out.ok ? 'create' : 'edit', 'discovery',
-      `${overlay}:${identity} → ${out.ok ? 'enrolled device#' + out.id + ' via ' + out.label : 'FAILED ' + out.outcome}`);
-    res.status(out.ok ? 200 : 502).json(out);
+      `${overlay}:${identity} → ${out.ok ? (matched ? 'key installed on existing device#' : 'enrolled device#') + out.id + ' via ' + out.label : 'FAILED ' + out.outcome}`);
+    res.status(out.ok ? 200 : 502).json({ ...out, matched });
   });
 
   setInterval(async () => {

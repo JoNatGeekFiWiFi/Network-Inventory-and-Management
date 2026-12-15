@@ -8316,7 +8316,9 @@ async function renderDiscovery(enable) {
   const creds = meta.creds || [];
   const credRows = creds.map(c => `<div class="row"><strong>${esc(c.label)}</strong>
       <span class="mono">${esc(c.username)}</span><span>${esc(c.platform || 'any platform')}</span>
-      <span class="sec-muted small">${c.last_ok_at ? 'last worked ' + esc(c.last_ok_at) : 'never used'}</span>
+      <span class="sec-muted small">${c.enabled ? (c.last_ok_at ? 'last worked ' + esc(c.last_ok_at) : 'never used') : 'disabled'}</span>
+      <input type="password" id="np-${c.id}" placeholder="new password" style="width:150px"/>
+      <button class="btn sm" onclick="editDiscoveryCred(${c.id})">Save</button>
       <button class="btn sm" onclick="delDiscoveryCred(${c.id})">Remove</button></div>`).join('');
   const candRows = rows.map(r => `<div class="row rowlink">
       <strong>${esc(r.overlay)}</strong>
@@ -8357,6 +8359,20 @@ async function addDiscoveryCred() {
   catch (e) { toast(e.message); }
 }
 
+// Update an entry in place. The password box is deliberately blank: the API never returns stored
+// passwords, so saving with it empty must mean "leave the password as it is".
+async function editDiscoveryCred(id) {
+  const el = $('#np-' + id);
+  const body = {};
+  if (el && el.value) body.password = el.value;
+  if (!body.password) return toast('Type the new password first');
+  try {
+    await api('/discovery/creds/' + id, { method: 'PUT', body });
+    toast('Password updated');
+    renderDiscovery();
+  } catch (e) { toast(e.message); }
+}
+
 async function delDiscoveryCred(id) {
   if (!confirm('Remove this login from the list?')) return;
   try { await api('/discovery/creds/' + id, { method: 'DELETE' }); renderDiscovery(); } catch (e) { toast(e.message); }
@@ -8369,7 +8385,10 @@ async function enrollDiscovery(overlay, identity, address, btn) {
     // Report the step that stopped it, not just "failed" — the operator needs to know whether to
     // look at credentials, reachability or the key.
     const bad = (r.steps || []).find(s => !s.ok);
-    toast(r.ok ? 'Enrolled and filed for assignment' : 'Not enrolled: ' + (bad ? bad.step + ' — ' + bad.detail : 'unknown'));
+    toast(r.ok
+      ? (r.matched ? 'Key installed on an existing device (' + r.matched + ' match); its details were kept'
+                   : 'Enrolled and filed for assignment')
+      : 'Not enrolled: ' + (bad ? bad.step + ' — ' + bad.detail : 'unknown'));
     renderDiscovery();
   } catch (e) { toast(e.message); if (btn) { btn.disabled = false; btn.textContent = 'Enroll'; } }
 }
