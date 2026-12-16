@@ -1089,7 +1089,9 @@ export default function registerNetwork(app, ctx) {
         return { ok: true, platform: 'openwrt', identity: parseOpenWrtIdentity(out) };
       }
     }
-    return { ok: false };
+    // Neither shape answered. Carry WHY, so the caller can tell "wrong password, try the next one"
+    // from "nothing is listening" and stop rather than spraying the whole list at a dead host.
+    return { ok: false, error: (mtk && mtk.error) || (wrt && wrt.error) || 'no response' };
   }
 
 
@@ -1237,18 +1239,48 @@ export default function registerNetwork(app, ctx) {
     const pub = (getSetting('mgmt_ssh_pubkey') || '').trim();
     if (!pub) return { ok: false, outcome: 'no-key', detail: 'No management SSH key yet: open Settings and generate one first' };
 
-    // The credential is needed to identify the platform, so the first one is used as a probe and
-    // then the runner repeats the ordering properly once it knows what the box is.
+    // Identify the platform BEFORE the runner needs it, cycling the credential list until one is
+    // accepted. Using creds[0] blindly was a real bug on the live fleet: a unit that only accepts
+    // the 7th password was probed with the 1st, reported "unidentified", and abandoned — so a sweep
+    // over 66 devices enrolled exactly zero even though 16 of them answered on SSH and 15 of those
+    // accept a saved credential.
+    //
+    // This deliberately does not burn the credential list twice: the winner is handed to the runner
+    // as the first choice, so a device costs one identification pass + one login, not two passes.
+    if (!candidate.__probed) {
+      const probeOrder = [...creds].sort((a, b) => (a.sort_order ?? 100) - (b.sort_order ?? 100));
+      let winner = null, lastError = '';
+      for (const c of probeOrder) {
+        const p = await probeHost(c, address).catch(() => null);
+        if (p && p.ok) { winner = { cred: c, probe: p }; break; }
+        const why = String((p && p.error) || '');
+        lastError = why;
+        // Nothing is listening, or the device is refusing hard: stop instead of spraying.
+        if (/too many|locked|denied by policy|maximum/i.test(why)) break;
+        if (/no response|timed out|econnrefused|econnreset|unreachable|no route/i.test(why)) break;
+      }
+      if (!winner) return { ok: false, outcome: 'unidentified', detail: lastError || 'no credential identified the device' };
+      candidate.__probed = winner.probe;
+      candidate.__cred = winner.cred;
+      // Order the runner's list so the credential that just worked is tried first.
+      creds.splice(0, creds.length, winner.cred, ...creds.filter(c => c !== winner.cred));
+    }
+
     const { enrollCandidate } = await import('../lib/discovery-runner.js');
     // Per-call, never shared: two enrollments in flight must not read each other's platform and
     // install a RouterOS key onto an OpenWrt box.
-    const platform = { value: null };
+    // Seeded from the identification pass above. It used to be set AFTER enrollCandidate returned,
+    // which is too late: keyInstall() is called DURING the run and read null every time, so every
+    // install fell through to 'unsupported platform' and no key was ever written.
+    const platform = { value: (candidate.__probed && candidate.__probed.platform) || null };
     let matched = null;   // how the device was recognised: ref | identity | address | null (new)
     const out = await enrollCandidate(candidate, creds, {
       publicKey: pub,
       usernames: ['admin', 'root'],
       keyTry: (host, username) => keyWorks(host, username),
-      probe: (host, keyAuth) => probeHost(keyAuth || creds[0], host),
+      // Identification already happened above (cycling the list); reuse that result rather than
+      // probing again, and fall back to a real probe only when the caller skipped it.
+      probe: (host, keyAuth) => candidate.__probed || probeHost(keyAuth || creds[0], host),
       attempt: (cred) => rawAttempt(cred, creds, address)(cred),
       keyInstall: (host, cred, key) => installKeyFor(platform.value, host, cred, key),
       keyProbe: (host, username) => keyWorks(host, username),
