@@ -155,5 +155,24 @@ function makeDeps(over = {}) {
   ok(JSON.stringify(r).includes('mtk'), 'but does name which credential succeeded, for the audit trail');
 }
 
+// ---- the probe contract -----------------------------------------------------------------------
+// The runner calls deps.probe(...).catch(). A caller that already identified the device and wants to
+// short-circuit the probe will naturally return the cached result directly — and if that is a plain
+// object rather than a promise, this throws. Measured on a live sweep: every device that DID
+// identify crashed this way, so the only units that could have enrolled were the ones that failed.
+{
+  let threw = null;
+  const { deps } = makeDeps({ probe: async () => ({ ok: true, platform: 'routeros', identity: {} }) });
+  try { await enrollCandidate(CAND, CREDS, deps); } catch (e) { threw = e; }
+  ok(threw === null, 'an async probe that returns a cached identity works', threw && threw.message);
+}
+{
+  // The specific shape that broke: a non-promise return from probe().
+  const { deps } = makeDeps({ probe: () => ({ ok: true, platform: 'routeros', identity: {} }) });
+  let err = null;
+  try { await enrollCandidate(CAND, CREDS, deps); } catch (e) { err = e; }
+  ok(err !== null, 'a NON-async probe is caught here rather than in production', 'this is why probe must be async');
+}
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

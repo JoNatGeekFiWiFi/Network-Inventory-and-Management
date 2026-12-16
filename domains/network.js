@@ -1233,6 +1233,8 @@ export default function registerNetwork(app, ctx) {
    * attribute the change to a person or to the job.
    */
   async function enrollOne(candidate, req) {
+    // Internal memo shared by this function's closures — not persisted, not returned.
+    candidate = Object.assign({}, candidate);
     const { overlay, identity, address } = candidate;
     const creds = credsFor();
     if (!creds.length) return { ok: false, outcome: 'no-credentials', detail: 'No credentials saved yet' };
@@ -1280,7 +1282,11 @@ export default function registerNetwork(app, ctx) {
       keyTry: (host, username) => keyWorks(host, username),
       // Identification already happened above (cycling the list); reuse that result rather than
       // probing again, and fall back to a real probe only when the caller skipped it.
-      probe: (host, keyAuth) => candidate.__probed || probeHost(keyAuth || creds[0], host),
+      //
+      // Must be async: the runner calls deps.probe(...).catch(), and returning a plain object here
+      // threw "deps.probe(...).catch is not a function" for every device that DID identify — i.e.
+      // precisely the ones that would have enrolled. Measured on the live sweep: 8 such errors.
+      probe: async (host, keyAuth) => candidate.__probed || probeHost(keyAuth || creds[0], host),
       attempt: (cred) => rawAttempt(cred, creds, address)(cred),
       keyInstall: (host, cred, key) => installKeyFor(platform.value, host, cred, key),
       keyProbe: (host, username) => keyWorks(host, username),
