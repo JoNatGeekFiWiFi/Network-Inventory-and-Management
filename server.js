@@ -85,17 +85,24 @@ import { sshExec, setFallbackCredentials, fallbackStatus } from './lib/sshexec.j
 import { defaultKeyPath, loadKey, generateKey, isPublicKey } from './lib/mgmtkey.js';
 import { defaultBoxPath } from './lib/secretbox.js';
 import { probeDevice } from './lib/probe.js';
+import { agentFor } from './lib/routersocket.js';
 
+//
+// Requests to a router share one long-lived socket (lib/routersocket.js). RouterOS books a `/user
+// active` entry per REST connection and never clears it when the client hangs up, so a connection
+// per request leaks a permanent session per request — unfixable afterwards, because the device
+// refuses to remove those rows.
+//
 // HTTP(S) JSON request with a timeout; https tolerates self-signed certs (RouterOS). Returns {status, body}.
 function reqJson(mod, urlStr, opts = {}) {
-  const { headers = {}, method = 'GET', body = null, timeoutMs = 12000 } = opts;
+  const { headers = {}, method = 'GET', body = null, timeoutMs = 12000, agent = agentFor(mod) } = opts;
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(urlStr); } catch (e) { return reject(e); }
     const payload = body ? JSON.stringify(body) : null;
     const h = Object.assign({}, headers);
     if (payload) { h['Content-Type'] = 'application/json'; h['Content-Length'] = Buffer.byteLength(payload); }
-    const o = { hostname: u.hostname, port: u.port || (mod === https ? 443 : 80), path: u.pathname + u.search, method, headers: h, timeout: timeoutMs };
+    const o = { hostname: u.hostname, port: u.port || (mod === https ? 443 : 80), path: u.pathname + u.search, method, headers: h, timeout: timeoutMs, agent };
     if (mod === https) o.rejectUnauthorized = false;
     const req = mod.request(o, (res) => {
       let data = '';
