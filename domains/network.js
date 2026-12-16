@@ -1,5 +1,6 @@
 import { inventoryReview } from "../lib/overlay-review.js";
 import { matchExisting, parseOpenWrtIdentity, OPENWRT_ID_PROBE } from "../lib/discovery-enroll.js";
+import { sweepDue, selectCandidates, runSweep } from "../lib/discovery-sweep.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -1038,9 +1039,6 @@ export default function registerNetwork(app, ctx) {
 
   // ---- enrollment: the credential list and the real device operations --------------------------
 
-  // The platform is discovered mid-run, so the key-install closure reads it from here.
-  const platformRef = { value: null };
-
   const boxKey = () => loadSecretBoxKey(SECRETBOX_PATH);
   const credsFor = () => db.prepare('SELECT * FROM discovery_creds WHERE enabled=1 ORDER BY sort_order, id').all()
     .map(r => {
@@ -1224,20 +1222,27 @@ export default function registerNetwork(app, ctx) {
   // ---- enroll one discovered device ----------------------------------------------------------
   // Identify -> authenticate -> install key -> PROVE the key -> file. Each step is reported, and a
   // device is filed only when all of them passed, so a half-enrolled unit never looks finished.
-  app.post('/api/discovery/enroll', requireNoc, async (req, res) => {
-    const b = req.body || {};
-    const overlay = String(b.overlay || ''), identity = String(b.identity || ''), address = String(b.address || '');
-    if (!overlay || !identity || !/^\d{1,3}(\.\d{1,3}){3}$/.test(address))
-      return res.status(400).json({ error: 'overlay, identity and a plain IPv4 address are required' });
+  /**
+   * Enroll one candidate. Shared by the operator's button and the daily sweep, so both take the
+   * identical path: same credential ordering, same key-install, same "the key login is the proof"
+   * check, same filing rules. A second implementation for the scheduled case would drift.
+   *
+   * `req` is null for a scheduled sweep — audit() accepts that, and the caller decides whether to
+   * attribute the change to a person or to the job.
+   */
+  async function enrollOne(candidate, req) {
+    const { overlay, identity, address } = candidate;
     const creds = credsFor();
-    if (!creds.length) return res.status(400).json({ error: 'No credentials saved yet' });
+    if (!creds.length) return { ok: false, outcome: 'no-credentials', detail: 'No credentials saved yet' };
     const pub = (getSetting('mgmt_ssh_pubkey') || '').trim();
-    if (!pub) return res.status(400).json({ error: 'No management SSH key yet: open Settings and generate one first' });
+    if (!pub) return { ok: false, outcome: 'no-key', detail: 'No management SSH key yet: open Settings and generate one first' };
 
     // The credential is needed to identify the platform, so the first one is used as a probe and
     // then the runner repeats the ordering properly once it knows what the box is.
     const { enrollCandidate } = await import('../lib/discovery-runner.js');
-    const candidate = { overlay, identity, address };
+    // Per-call, never shared: two enrollments in flight must not read each other's platform and
+    // install a RouterOS key onto an OpenWrt box.
+    const platform = { value: null };
     let matched = null;   // how the device was recognised: ref | identity | address | null (new)
     const out = await enrollCandidate(candidate, creds, {
       publicKey: pub,
@@ -1245,7 +1250,7 @@ export default function registerNetwork(app, ctx) {
       keyTry: (host, username) => keyWorks(host, username),
       probe: (host, keyAuth) => probeHost(keyAuth || creds[0], host),
       attempt: (cred) => rawAttempt(cred, creds, address)(cred),
-      keyInstall: (host, cred, key) => installKeyFor(platformRef.value, host, cred, key),
+      keyInstall: (host, cred, key) => installKeyFor(platform.value, host, cred, key),
       keyProbe: (host, username) => keyWorks(host, username),
       file: (rec) => {
         const rows = db.prepare(`SELECT id,discovery_ref,zt_node_id,wg_public_key,mgmt_address,discovery_address
@@ -1275,21 +1280,91 @@ export default function registerNetwork(app, ctx) {
       },
     });
 
-    // platformRef is how the key-install step learns the platform the probe decided on.
-    if (out.platform) platformRef.value = out.platform;
+    // platform is how the key-install step learns the platform the probe decided on.
+    if (out.platform) platform.value = out.platform;
     if (out.ok) {
       db.prepare('UPDATE discovery_creds SET last_ok_at=datetime(\'now\'), last_ok_device=? WHERE id=?')
         .run(out.record?.name || address, (creds.find(c => c.label === out.label) || {}).id || 0);
     }
     audit(req, out.ok ? 'create' : 'edit', 'discovery',
       `${overlay}:${identity} → ${out.ok ? (matched ? 'key installed on existing device#' : 'enrolled device#') + out.id + ' via ' + out.label : 'FAILED ' + out.outcome}`);
-    res.status(out.ok ? 200 : 502).json({ ...out, matched });
+    return { ...out, matched };
+  }
+
+  app.post('/api/discovery/enroll', requireNoc, async (req, res) => {
+    const b = req.body || {};
+    const overlay = String(b.overlay || ''), identity = String(b.identity || ''), address = String(b.address || '');
+    if (!overlay || !identity || !/^\d{1,3}(\.\d{1,3}){3}$/.test(address))
+      return res.status(400).json({ error: 'overlay, identity and a plain IPv4 address are required' });
+    const out = await enrollOne({ overlay, identity, address }, req);
+    // A missing prerequisite is the caller's problem to fix, not a device failure.
+    if (out.outcome === 'no-credentials' || out.outcome === 'no-key') return res.status(400).json({ error: out.detail });
+    res.status(out.ok ? 200 : 502).json(out);
   });
 
   setInterval(async () => {
     try { if (enabled()) await review(null, true); }
     catch { console.error('Discovery import failed; retrying next cycle'); }
   }, 600000).unref();
+
+  /**
+   * Daily enrollment sweep.
+   *
+   * Import files devices; this is what actually finishes setting them up. They are separate jobs
+   * because import is a cheap overlay read and enrollment types passwords at live routers — but
+   * keeping them in one feature meant "auto-import is on" looked like automation while every row
+   * stayed platform=unknown. This closes that.
+   *
+   * Once every 24 hours, guarded by a persisted timestamp rather than an in-memory timer, so a
+   * restart does not cause a second pass in the same day. Ordered `ORDER BY id` so a capped sweep
+   * continues where the previous one stopped instead of retrying the same head of the list forever.
+   */
+  async function enrollSweep(trigger = 'auto') {
+    const last = (db.prepare("SELECT value FROM settings WHERE key='discovery_enroll_last'").get() || {}).value;
+    if (trigger === 'auto' && !sweepDue(last, Date.now())) return { skipped: 'not-due', last };
+
+    const rows = db.prepare(`SELECT id,name,discovery_ref,discovery_address,status,assigned_site_id,assigned_pop_id,archived_at
+      FROM devices WHERE discovery_ref IS NOT NULL ORDER BY id`).all();
+    const candidates = selectCandidates(rows);
+
+    // Nothing to do is a real outcome, not a reason to burn the day's slot.
+    if (!candidates.length) return { attempted: 0, enrolled: 0, failed: 0, skipped: 0, results: [], stoppedBy: null };
+
+    const summary = await runSweep({
+      candidates,
+      log: (m) => console.log(m),
+      enroll: async (d) => {
+        // The overlay and identity were recorded when the row was imported; enrollOne needs them to
+        // recognise the same device again rather than filing a second row.
+        const ref = String(d.discovery_ref || '');
+        const [overlay, ...rest] = ref.split(':');
+        return enrollOne({ overlay, identity: rest.join(':'), address: d.discovery_address }, null);
+      },
+    });
+
+    db.prepare("INSERT INTO settings (key,value) VALUES ('discovery_enroll_last',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(new Date().toISOString());
+
+    const msg = `daily sweep: ${summary.enrolled} enrolled, ${summary.failed} failed, ${summary.skipped} skipped`
+      + (summary.stoppedBy ? ` (stopped: ${summary.stoppedBy})` : '');
+    console.log('discovery ' + msg);
+    audit(null, 'edit', 'discovery', 'enrollment ' + msg);
+    return summary;
+  }
+
+  // Checked hourly; the persisted timestamp is what actually paces it to once a day.
+  if (process.env.DISCOVERY_ENROLL !== 'off' && process.env.DEMO_MODE !== '1') {
+    setInterval(() => { enrollSweep('auto').catch(e => console.warn('discovery enrollment sweep:', e.message)); }, 60 * 60 * 1000).unref();
+    // First check shortly after boot, so a fresh deploy does not wait an hour to notice it is due.
+    setTimeout(() => { enrollSweep('auto').catch(() => {}); }, 120000).unref?.();
+  }
+
+  app.post('/api/discovery/enroll-sweep', requireNoc, async (req, res) => {
+    try { res.json(await enrollSweep('manual')); }
+    catch (e) { res.status(502).json({ error: String(e.message || e) }); }
+  });
+
+  Object.assign(ctx.jobs, { enrollSweep });
 
   async function ztFetch(path, token, ms = 15000) {
     const ac = new AbortController();
