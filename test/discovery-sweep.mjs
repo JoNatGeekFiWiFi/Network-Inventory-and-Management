@@ -29,6 +29,12 @@ ok(selectCandidates([{ ...good, archived_at: '2026-01-01' }]).length === 0, 'an 
 ok(selectCandidates([{ ...good, assigned_site_id: 7 }]).length === 0, 'an assigned device is not re-enrolled');
 ok(selectCandidates([{ ...good, assigned_pop_id: 3 }]).length === 0, 'an assigned-to-POP device is not re-enrolled');
 ok(selectCandidates([{ ...good, discovery_address: '' }]).length === 0, 'no address → nothing to connect to');
+// Already enrolled: filing sets platform, and filing only happens after the key login is proven.
+ok(selectCandidates([{ ...good, platform: 'routeros' }]).length === 0, 'an already-enrolled device is not re-attempted');
+ok(selectCandidates([{ ...good, platform: 'openwrt' }]).length === 0, 'an already-enrolled OpenWrt device is not re-attempted');
+ok(selectCandidates([{ ...good, platform: 'unknown' }]).length === 1, 'platform=unknown means not yet enrolled, so it IS retried');
+ok(selectCandidates([{ ...good, platform: '' }]).length === 1, 'a blank platform is treated as not yet enrolled');
+ok(selectCandidates([{ ...good, platform: null }]).length === 1, 'a null platform is treated as not yet enrolled');
 ok(selectCandidates([{ ...good, discovery_address: 'not-an-ip' }]).length === 0, 'a malformed address is skipped rather than dialled');
 ok(selectCandidates([{ ...good, discovery_address: '10.0.0.5/32' }]).length === 0, 'a CIDR is not an address to dial');
 ok(selectCandidates(null).length === 0, 'a missing list does not throw');
