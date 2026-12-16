@@ -1,6 +1,6 @@
 import { inventoryReview } from "../lib/overlay-review.js";
 import { matchExisting, parseOpenWrtIdentity, OPENWRT_ID_PROBE } from "../lib/discovery-enroll.js";
-import { sweepDue, selectCandidates, runSweep } from "../lib/discovery-sweep.js";
+import { sweepDue, selectCandidates, runSweep, sshReachable } from "../lib/discovery-sweep.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -1333,6 +1333,8 @@ export default function registerNetwork(app, ctx) {
     const summary = await runSweep({
       candidates,
       log: (m) => console.log(m),
+      // Skip addresses with no SSH before spending an enrollment budget on them.
+      reachable: (d) => sshReachable(d.discovery_address),
       enroll: async (d) => {
         // The overlay and identity were recorded when the row was imported; enrollOne needs them to
         // recognise the same device again rather than filing a second row.

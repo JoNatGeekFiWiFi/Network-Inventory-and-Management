@@ -3,7 +3,7 @@
 // The enrollment rules themselves are tested in discovery-enroll.mjs. What is tested here is the
 // scheduling layer, because the failure mode it exists to prevent is not a single bad login — it is
 // a loop that hammers a fleet, or a "feature" that is switched on and quietly does nothing.
-import { sweepDue, selectCandidates, runSweep, SWEEP_INTERVAL_MS, MAX_PER_SWEEP } from '../lib/discovery-sweep.js';
+import { sweepDue, selectCandidates, runSweep, sshReachable, SWEEP_INTERVAL_MS, MAX_PER_SWEEP } from '../lib/discovery-sweep.js';
 import { OUTCOME } from '../lib/discovery-enroll.js';
 let pass = 0, fail = 0;
 const ok = (c, m, x) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m, c ? '' : (x ?? '')); };
@@ -129,6 +129,59 @@ const cands = (n) => Array.from({ length: n }, (_, i) => ({ id: i + 1, discovery
     enroll: async () => ({ ok: false, outcome: 'key-install-failed', steps: [{ step: 'install management key', ok: false, detail: 'denied' }] }),
   });
   ok(r.results[0].steps.length === 1 && r.results[0].steps[0].ok === false, 'failed step detail survives into the summary');
+}
+
+// ---- the reachability gate -------------------------------------------------------------------
+// Measured on a real fleet: 39 of 66 discovered addresses had no SSH, and enrolling one of those
+// costs ~48s of timeouts. Without this gate the sweep spent its whole budget on dead units and
+// never reached a device that would have answered.
+{
+  const asked = [];
+  const r = await runSweep({
+    candidates: cands(4),
+    reachable: async (d) => { asked.push(d.id); return d.id !== 1 && d.id !== 2; },  // 1 and 2 are dead
+    enroll: async () => ({ ok: true, outcome: OUTCOME.OK }),
+  });
+  ok(asked.length === 4, 'every candidate is TCP-checked first', 'checked ' + asked.length);
+  ok(r.unreachable === 2, 'dead addresses are counted as unreachable, not as enroll failures', 'unreachable=' + r.unreachable);
+  ok(r.enrolled === 2 && r.failed === 0, 'unreachable addresses do not pollute the failure count');
+  ok(r.results.filter(x => x.outcome === OUTCOME.UNREACHABLE).length === 2, 'each skipped address is recorded with a reason');
+}
+{
+  // The gate must not swallow a real enrollment: reachable devices still get fully attempted.
+  const enrolledIds = [];
+  await runSweep({
+    candidates: cands(3),
+    reachable: async () => true,
+    enroll: async (d) => { enrolledIds.push(d.id); return { ok: true, outcome: OUTCOME.OK }; },
+  });
+  ok(enrolledIds.length === 3, 'a reachable device is never skipped by the gate');
+}
+{
+  // A probe that itself throws must be treated as unreachable, not crash the sweep.
+  const r = await runSweep({
+    candidates: cands(2),
+    reachable: async () => { throw new Error('probe exploded'); },
+    enroll: async () => { throw new Error('should not be reached'); },
+  });
+  ok(r.unreachable === 2 && r.attempted === 2, 'a throwing probe degrades to unreachable instead of crashing');
+}
+{
+  // Optional: omitting the gate must still work (the manual path may not have it).
+  const r = await runSweep({ candidates: cands(2), enroll: async () => ({ ok: true, outcome: OUTCOME.OK }) });
+  ok(r.enrolled === 2, 'the gate is optional; a sweep without it still enrols everything');
+}
+
+// ---- the probe itself ------------------------------------------------------------------------
+ok(await sshReachable('not-an-ip') === false, 'a malformed address is not dialled');
+ok(await sshReachable('') === false, 'an empty address is not dialled');
+ok(await sshReachable(null) === false, 'a missing address is not dialled');
+// A closed port on loopback: must report false quickly rather than hanging the sweep.
+{
+  const started = Date.now();
+  const up = await sshReachable('127.0.0.1', { port: 9, timeoutMs: 400 });
+  ok(up === false, 'a closed port reports unreachable');
+  ok(Date.now() - started < 3000, 'a closed port is rejected quickly, not by hanging', 'took ' + (Date.now() - started) + 'ms');
 }
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
