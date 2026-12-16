@@ -1378,7 +1378,10 @@ export default function registerNetwork(app, ctx) {
     const last = (db.prepare("SELECT value FROM settings WHERE key='discovery_enroll_last'").get() || {}).value;
     if (trigger === 'auto' && !sweepDue(last, Date.now())) return { skipped: 'not-due', last };
 
-    const rows = db.prepare(`SELECT id,name,discovery_ref,discovery_address,status,assigned_site_id,assigned_pop_id,archived_at
+    // `platform` must be selected: selectCandidates() uses it to skip devices that already enrolled.
+    // Omitting it meant every row looked unfinished, so completed devices were re-attempted daily and
+    // filled the per-sweep cap — the tail of the fleet could never be reached.
+    const rows = db.prepare(`SELECT id,name,discovery_ref,discovery_address,status,assigned_site_id,assigned_pop_id,archived_at,platform
       FROM devices WHERE discovery_ref IS NOT NULL ORDER BY id`).all();
     const candidates = selectCandidates(rows);
 

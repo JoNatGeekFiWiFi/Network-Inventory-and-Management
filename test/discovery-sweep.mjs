@@ -35,6 +35,15 @@ ok(selectCandidates([{ ...good, platform: 'openwrt' }]).length === 0, 'an alread
 ok(selectCandidates([{ ...good, platform: 'unknown' }]).length === 1, 'platform=unknown means not yet enrolled, so it IS retried');
 ok(selectCandidates([{ ...good, platform: '' }]).length === 1, 'a blank platform is treated as not yet enrolled');
 ok(selectCandidates([{ ...good, platform: null }]).length === 1, 'a null platform is treated as not yet enrolled');
+// The selector can only see columns the caller selected. A row shape without `platform` is what a
+// query that forgot to select it hands over — and it silently made every finished device look
+// unfinished, so the sweep re-did them and never reached the tail of the fleet.
+{
+  const { platform, ...noPlatformColumn } = { ...good, platform: 'routeros' };
+  ok(selectCandidates([noPlatformColumn]).length === 1,
+    'a row with no platform SELECTED looks unfinished — the caller must select it',
+    'if this ever returns 0, the selector changed and the query no longer needs platform');
+}
 ok(selectCandidates([{ ...good, discovery_address: 'not-an-ip' }]).length === 0, 'a malformed address is skipped rather than dialled');
 ok(selectCandidates([{ ...good, discovery_address: '10.0.0.5/32' }]).length === 0, 'a CIDR is not an address to dial');
 ok(selectCandidates(null).length === 0, 'a missing list does not throw');
