@@ -1085,9 +1085,9 @@ export default function registerNetwork(app, ctx) {
     if (wrt && wrt.ok) {
       const out = String(wrt.stdout || '').trim();
       if (out && !/routerboard/i.test(out)) {
-        // The command separates the two reads with a bare `echo`, so a device with a model reads
-        // back ['KAT-K500A', '', 'Spark'] and position-based destructuring picked the BLANK line as
-        // the hostname. parseOpenWrtIdentity drops empties; it is tested directly.
+        // The probe labels both reads (model= / name=) so neither value can shift into the other's
+        // slot. Position-based parsing got this wrong in both directions; parseOpenWrtIdentity is
+        // tested directly against both cases.
         return { ok: true, platform: 'openwrt', identity: parseOpenWrtIdentity(out) };
       }
     }
