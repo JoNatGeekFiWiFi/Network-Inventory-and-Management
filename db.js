@@ -52,6 +52,11 @@ export function migrate() {
   ensure('devices', 'zt_node_id', 'TEXT');
   ensure('devices', 'discovery_ref', 'TEXT');
   ensure('devices', 'discovery_address', 'TEXT');
+  // When enrollment last tried this device. The per-sweep cap means 40 devices a night against a
+  // fleet of 66 — without this the sweep re-tried the same head of the list every night and the
+  // tail was never reached (measured: it stalled at id 128 forever). Ordering candidates by this
+  // column makes the sweep rotate, so every device is covered within a couple of days.
+  ensure('devices', 'discovery_tried_at', 'TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_discovery_ref ON devices(discovery_ref)');
   // Fleet logins used by discovery enrollment, in the order they are offered.
   //

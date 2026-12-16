@@ -1381,8 +1381,13 @@ export default function registerNetwork(app, ctx) {
     // `platform` must be selected: selectCandidates() uses it to skip devices that already enrolled.
     // Omitting it meant every row looked unfinished, so completed devices were re-attempted daily and
     // filled the per-sweep cap — the tail of the fleet could never be reached.
-    const rows = db.prepare(`SELECT id,name,discovery_ref,discovery_address,status,assigned_site_id,assigned_pop_id,archived_at,platform
-      FROM devices WHERE discovery_ref IS NOT NULL ORDER BY id`).all();
+    // `platform` must be selected: selectCandidates() uses it to skip devices that already enrolled.
+    // Ordering by when each device was last tried makes sweeps ROTATE rather than always start at the
+    // head of the list. With 40 a night against 66 devices, an id-ordered sweep re-tried the same
+    // devices forever and the tail never ran (measured: stalled at id 128 across three sweeps).
+    const rows = db.prepare(`SELECT id,name,discovery_ref,discovery_address,status,assigned_site_id,assigned_pop_id,archived_at,platform,discovery_tried_at
+      FROM devices WHERE discovery_ref IS NOT NULL
+      ORDER BY COALESCE(discovery_tried_at,''), id`).all();
     const candidates = selectCandidates(rows);
 
     // Nothing to do is a real outcome, not a reason to burn the day's slot.
@@ -1394,6 +1399,9 @@ export default function registerNetwork(app, ctx) {
       // Skip addresses with no SSH before spending an enrollment budget on them.
       reachable: (d) => sshReachable(d.discovery_address),
       enroll: async (d) => {
+        // Stamp the attempt BEFORE trying, whatever the outcome. A device that is unreachable or has
+        // no saved password must move to the back of the rotation, or it occupies the cap forever.
+        db.prepare("UPDATE devices SET discovery_tried_at=? WHERE id=?").run(new Date().toISOString(), d.id);
         // The overlay and identity were recorded when the row was imported; enrollOne needs them to
         // recognise the same device again rather than filing a second row.
         const ref = String(d.discovery_ref || '');
