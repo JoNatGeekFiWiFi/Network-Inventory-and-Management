@@ -1,5 +1,5 @@
 // Enrollment policy: the rules that keep automated login from locking us out of our own fleet.
-import { tryCredentials, shouldTryNext, platformPlan, verifyEnrollment, enrollmentRecord, matchExisting, parseOpenWrtIdentity, OPENWRT_ID_PROBE, OUTCOME }
+import { tryCredentials, shouldTryNext, platformPlan, verifyEnrollment, enrollmentRecord, matchExisting, parseOpenWrtIdentity, parseRouterOSIdentity, OPENWRT_ID_PROBE, OUTCOME }
   from '../lib/discovery-enroll.js';
 let pass = 0, fail = 0;
 const ok = (c, m, x) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m, c ? '' : (x ?? '')); };
@@ -123,6 +123,29 @@ const C = [
   ok(matchExisting({ devices: null, candidate: CAND }) === null, 'a missing inventory is handled, not crashed');
   // Case must not decide identity: ZeroTier node ids come back upper-case from some API versions.
   ok(matchExisting({ devices: [{ id: 3, zt_node_id: 'ABCDEF0123' }], candidate: CAND })?.id === 3, 'node-id matching ignores case');
+}
+
+// RouterOS identity. The real stdout from a KEY-authenticated login, which carries no command echo —
+// slicing off the first line unconditionally deleted the hostname and every enrolment was filed as
+// the board name, "hAP".
+{
+  const noEcho = '  name: 6850-S-6th-Ave\n\n   routerboard: yes\n    board-name: hAP ax^2\n     model: C52iG-5HaxD2HaxD\n  serial-number: HE908HGDFFJ\n';
+  const id = parseRouterOSIdentity(noEcho);
+  ok(id.name === '6850-S-6th-Ave', 'without an echo, the real hostname is read, not the board name', JSON.stringify(id));
+  ok(id.name !== 'hAP', 'board-name is never mistaken for the hostname (the bug this replaces)');
+  ok(id.serial === 'HE908HGDFFJ', 'serial is read from the same output');
+
+  // With an echo, the echoed command line must not be mistaken for data.
+  const echoed = '/system/identity/print\n  name: 1717-Northern-POP\n  serial-number: HFA09FTN1PA\n';
+  const e = parseRouterOSIdentity(echoed);
+  ok(e.name === '1717-Northern-POP', 'an echoed command line is dropped, not parsed as the name', JSON.stringify(e));
+  ok(e.serial === 'HFA09FTN1PA', 'serial survives the echoed form');
+
+  ok(parseRouterOSIdentity('').name === null, 'empty output yields null');
+  ok(parseRouterOSIdentity(null).name === null, 'missing output is tolerated');
+  // A device with no identity name set: must not silently borrow the board name.
+  const boardOnly = '  board-name: hAP ax^2\n  serial-number: XX1\n';
+  ok(parseRouterOSIdentity(boardOnly).name === null, 'a missing hostname is null, never the board name');
 }
 
 // The OpenWrt identity probe output. Position-based parsing got this wrong in both directions: an

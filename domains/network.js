@@ -1,5 +1,5 @@
 import { inventoryReview } from "../lib/overlay-review.js";
-import { matchExisting, parseOpenWrtIdentity, OPENWRT_ID_PROBE } from "../lib/discovery-enroll.js";
+import { matchExisting, parseOpenWrtIdentity, parseRouterOSIdentity, OPENWRT_ID_PROBE } from "../lib/discovery-enroll.js";
 import { sweepDue, selectCandidates, runSweep, sshReachable } from "../lib/discovery-sweep.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
@@ -1070,15 +1070,19 @@ export default function registerNetwork(app, ctx) {
       ? { privateKey: (loadKey(MGMT_KEY_PATH) || {}).privateKey, password: undefined, username: cred.username }
       : { username: cred.username, password: cred.password };
 
-    // RouterOS echoes the command it ran before the result, so the first line is discarded.
+    // RouterOS sometimes echoes the command it ran before the result, sometimes not (it depends on
+    // the login type), so the echo is dropped only when it is actually there. Blindly discarding the
+    // first line threw away the real `name:` line for every key-authenticated device and the parser
+    // then matched `board-name: hAP` instead — all seven enrolments were filed as "hAP".
     const mtk = await sshAttempt({ host, ...auth, timeoutMs: 12000,
       rawCommand: '/system/identity/print; /system/routerboard/print' }).catch(() => null);
     if (mtk && mtk.ok) {
-      const lines = String(mtk.stdout || '').split(/\r?\n/).slice(1).join('\n');
-      if (/routerboard|RouterOS|name:/i.test(lines)) {
-        const serial = (lines.match(/serial-number:\s*(\S+)/i) || [])[1] || null;
-        const name = (lines.match(/name:\s*(\S+)/i) || [])[1] || null;
-        return { ok: true, platform: 'routeros', identity: { serial, name } };
+      const raw = String(mtk.stdout || '');
+      const body = /^\s*\/system\/identity\/print/i.test(raw)
+        ? raw.split(/\r?\n/).slice(1).join('\n')
+        : raw;
+      if (/routerboard|RouterOS|name:/i.test(body)) {
+        return { ok: true, platform: 'routeros', identity: parseRouterOSIdentity(body) };
       }
     }
 
