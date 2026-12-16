@@ -1050,10 +1050,16 @@ export default function registerNetwork(app, ctx) {
     }).filter(Boolean);
 
   /** One SSH login with exactly this credential — no platform fallback. */
-  const rawAttempt = (cred, creds, host) => async (c) => sshAttempt({
-    host, username: c.username, password: c.password, timeoutMs: 12000,
-    argv: ['sh', '-c', 'echo netinv-ok'],
-  });
+  const rawAttempt = (cred, creds, host) => async (c) => {
+    // Same shell problem as keyWorks(): `sh -c` exits 1 on RouterOS with a perfectly good password,
+    // which surfaced as "no credential worked" on four units whose password is in the list. A
+    // RouterOS command is the correct proof there; OpenWrt answers the argv form.
+    const raw = await sshAttempt({ host, username: c.username, password: c.password, timeoutMs: 12000,
+      rawCommand: '/system/identity/print' }).catch(() => null);
+    if (raw && raw.ok) return raw;
+    return sshAttempt({ host, username: c.username, password: c.password, timeoutMs: 12000,
+      argv: ['sh', '-c', 'echo netinv-ok'] }).catch(() => null);
+  };
 
   /** Identify the platform and read what the device says about itself. */
   async function probeHost(cred, host) {
@@ -1136,9 +1142,16 @@ export default function registerNetwork(app, ctx) {
   async function keyWorks(host, username) {
     const key = loadKey(MGMT_KEY_PATH);
     if (!key) return false;
-    const r = await sshAttempt({ host, username, privateKey: key.privateKey, password: undefined, timeoutMs: 12000,
+    // RouterOS has no shell: `sh -c` exits 1 even when the key is accepted, so a working key was
+    // reported as "key login failed" and three units were marked failed after a successful install.
+    // A RouterOS command proves the key works without asking the device for a shell; OpenWrt has a
+    // real /bin/sh and answers the argv form. Try the RouterOS shape first for a RouterOS user.
+    const raw = await sshAttempt({ host, username, privateKey: key.privateKey, password: undefined, timeoutMs: 12000,
+      rawCommand: '/system/identity/print' }).catch(() => null);
+    if (raw && raw.ok) return true;
+    const sh = await sshAttempt({ host, username, privateKey: key.privateKey, password: undefined, timeoutMs: 12000,
       argv: ['sh', '-c', 'echo netinv-key-ok'] }).catch(() => null);
-    return !!(r && r.ok);
+    return !!(sh && sh.ok);
   }
 
   const enabled = () => getSetting('discovery_import') === 'on';
