@@ -1,5 +1,5 @@
 // Enrollment policy: the rules that keep automated login from locking us out of our own fleet.
-import { tryCredentials, shouldTryNext, platformPlan, verifyEnrollment, enrollmentRecord, matchExisting, OUTCOME }
+import { tryCredentials, shouldTryNext, platformPlan, verifyEnrollment, enrollmentRecord, matchExisting, parseOpenWrtIdentity, OPENWRT_ID_PROBE, OUTCOME }
   from '../lib/discovery-enroll.js';
 let pass = 0, fail = 0;
 const ok = (c, m, x) => { c ? pass++ : fail++; console.log(c ? 'PASS' : 'FAIL', m, c ? '' : (x ?? '')); };
@@ -123,6 +123,23 @@ const C = [
   ok(matchExisting({ devices: null, candidate: CAND }) === null, 'a missing inventory is handled, not crashed');
   // Case must not decide identity: ZeroTier node ids come back upper-case from some API versions.
   ok(matchExisting({ devices: [{ id: 3, zt_node_id: 'ABCDEF0123' }], candidate: CAND })?.id === 3, 'node-id matching ignores case');
+}
+
+// The OpenWrt identity probe output. Position-based parsing got this wrong in both directions: an
+// empty model file shifted the hostname into the model slot, and the blank separator line used to
+// be read as the hostname on every unit. Labels make both unambiguous.
+{
+  const raw = 'model=KAT-K500A\nname=Spark\n';
+  const id = parseOpenWrtIdentity(raw);
+  ok(id.model === 'KAT-K500A', 'OpenWrt model is read from its label');
+  ok(id.name === 'Spark', 'OpenWrt hostname is read from its label', JSON.stringify(id));
+  // The case that broke simple line-splitting: no /tmp/sysinfo/model at all.
+  const noModel = parseOpenWrtIdentity('model=\nname=justhost\n');
+  ok(noModel.name === 'justhost', 'an absent model does not shift the hostname into the model slot');
+  ok(noModel.model === null, 'an absent model reports null rather than an empty string');
+  ok(parseOpenWrtIdentity('').name === null, 'empty output yields null, not undefined');
+  ok(parseOpenWrtIdentity(null).name === null, 'missing output is tolerated');
+  ok(/printf/.test(OPENWRT_ID_PROBE) && /name=/.test(OPENWRT_ID_PROBE), 'the probe labels its two reads');
 }
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);

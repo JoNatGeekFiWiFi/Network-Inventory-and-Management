@@ -1,5 +1,5 @@
 import { inventoryReview } from "../lib/overlay-review.js";
-import { matchExisting } from "../lib/discovery-enroll.js";
+import { matchExisting, parseOpenWrtIdentity, OPENWRT_ID_PROBE } from "../lib/discovery-enroll.js";
 // Network operations domain: everything that talks to RouterOS — DHCP leases, WiFi,
 // config backups (SFTP/FTP retrieval), zero-touch provisioning, the .npk package library,
 // provisioning bench nodes, fleet batch config, telemetry read APIs and the threat blocklist.
@@ -1078,14 +1078,17 @@ export default function registerNetwork(app, ctx) {
       }
     }
 
-    // OpenWrt: busybox dropbear, no command echo.
+    // OpenWrt: busybox dropbear, no command echo. The two reads are labelled because a device with no
+    // model file would otherwise shift its hostname into the model slot.
     const wrt = await sshAttempt({ host, ...auth, timeoutMs: 12000,
-      argv: ['sh', '-c', 'cat /tmp/sysinfo/model 2>/dev/null; echo; cat /proc/sys/kernel/hostname'] }).catch(() => null);
+      argv: ['sh', '-c', OPENWRT_ID_PROBE] }).catch(() => null);
     if (wrt && wrt.ok) {
       const out = String(wrt.stdout || '').trim();
       if (out && !/routerboard/i.test(out)) {
-        const [model, name] = out.split('\n');
-        return { ok: true, platform: 'openwrt', identity: { name: name || null, model: model || null } };
+        // The command separates the two reads with a bare `echo`, so a device with a model reads
+        // back ['KAT-K500A', '', 'Spark'] and position-based destructuring picked the BLANK line as
+        // the hostname. parseOpenWrtIdentity drops empties; it is tested directly.
+        return { ok: true, platform: 'openwrt', identity: parseOpenWrtIdentity(out) };
       }
     }
     return { ok: false };
